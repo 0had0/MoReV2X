@@ -123,6 +123,23 @@ def stage_a(seed, density, duration, skip_sumo):
     return True
 
 
+RAW_LOGS = ("ReceivedLog.txt", "phyDebugShort.txt", "Impairments.txt",
+            "SSPSlog.txt", "MacDropLog.txt", "ReEvaluationsLog.txt",
+            "ReservationsLog.txt", "AppTxLog.txt", "RcsLog.txt",
+            "RcsContentionLog.txt", "CBR_OutputFile.txt")
+
+
+def gzip_logs(out):
+    """Compress the bulky raw logs once the metrics CSVs are extracted.
+
+    The notebook and session metrics read session_metrics.csv and metrics/,
+    not the raw logs; gzip keeps them recoverable at ~1/10 of the size."""
+    for name in RAW_LOGS:
+        p = os.path.join(out, name)
+        if os.path.exists(p) and os.path.getsize(p) > 1024 * 1024:
+            subprocess.run(["gzip", "-f", p], check=False)
+
+
 def replay(cfg, seed, density, duration):
     trace = trace_dir(seed, density)
     out = os.path.join(OUT, "%s_s%d" % (cfg, seed))
@@ -142,9 +159,11 @@ def replay(cfg, seed, density, duration):
                         "--out", os.path.join(out, "metrics/")],
                        cwd=ROOT, check=True, capture_output=True)
     except subprocess.CalledProcessError as e:
-        tail = (e.stdout or b"")[-2000:].decode(errors="replace")
-        log("%s_s%d: FAILED (exit %d)\n%s" % (cfg, seed, e.returncode, tail))
+        detail = (e.stderr or b"")[-2000:] + (e.stdout or b"")[-500:]
+        log("%s_s%d: FAILED (exit %d)\n%s"
+            % (cfg, seed, e.returncode, detail.decode(errors="replace")))
         return "fail"
+    gzip_logs(out)
     with open(os.path.join(out, ".done"), "w") as f:
         f.write("%s seed %d\n" % (cfg, seed))
     log("%s_s%d: done in %.1f min" % (cfg, seed, (time.time() - t0) / 60.0))
@@ -176,11 +195,20 @@ def main():
     ap.add_argument("--jobs", type=int, default=5, help="parallel ns-3 replays")
     ap.add_argument("--skip-sumo", action="store_true")
     ap.add_argument("--status", action="store_true")
+    ap.add_argument("--gzip-done", action="store_true",
+                    help="compress raw logs of finished runs only")
     args = ap.parse_args()
 
     seeds = parse_seeds(args.seeds)
     configs = [c for c in args.configs.split(",") if c in CONFIGS]
     os.makedirs(OUT, exist_ok=True)
+    if args.gzip_done:
+        import glob as _glob
+        for d in sorted(_glob.glob(os.path.join(OUT, "*_s*"))):
+            if os.path.isdir(d) and os.path.exists(os.path.join(d, ".done")):
+                gzip_logs(d)
+        log("gzipped raw logs of finished runs")
+        return
     if args.status:
         status(seeds, configs, args.density)
         return

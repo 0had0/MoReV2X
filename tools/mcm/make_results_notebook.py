@@ -377,6 +377,186 @@ collisions at the intended receiver. The goodput and resource-demand
 estimates of the study remain the supply-side reference; the session
 metrics here are the demand-side reality check.""")
 
+md("""## 8. Ten-seed statistical validation (campaign)
+
+Sections 1-7 rest on **one** trace (d0.3, SUMO seed 1, ns-3 seed 1). To
+check that the ranking of the schedulers is not a seed artefact, the
+campaign replays **ten SUMO seeds** (1-10) of the same intersection and
+density under the five scheduler configs, each replay paired with the
+ns-3 RNG seed equal to the SUMO seed:
+
+| config | meaning |
+|---|---|
+| `base` | plain Mode 2 (dynamic selection for event classes) |
+| `allsps` | SB-SPS everywhere + re-evaluation + preemption + priority-aware sensing |
+| `persps` | SB-SPS for cam/intent/execution, dynamic for the negotiation classes |
+| `rcs` | Repeated Contention Scheduling, uniform PMF |
+| `rcsrel` | RCS + **round-relax priority-aware PMF**: fully skewed towards the priority's target subcarrier on contention round 1, blending smoothly to uniform on the last round (new `NrV2XRcsContention::RoundRelax`) |
+
+Each run produced `session_metrics.csv` with the same join as section 5
+(102 negotiation sessions per seed). Numbers below are mean +/- std over
+the ten seeds, with the individual seeds overlaid.""")
+
+code("""import glob
+
+# ---- load every campaign run (only runs whose .done marker exists) ----
+rows = []
+for path in sorted(glob.glob('results/camp/*_s*/session_metrics.csv')):
+    run_dir = os.path.dirname(path)
+    if not os.path.exists(os.path.join(run_dir, '.done')):
+        continue
+    cfg, seed = os.path.basename(run_dir).rsplit('_s', 1)
+    df = pd.read_csv(path)
+    ok = df[df.success == 1]
+    rows.append({
+        'config': cfg, 'seed': int(seed),
+        'sessions': len(df),
+        'req_lost': int((1 - df.req_ok).sum()),
+        'resp_lost': int((1 - df.resp_ok).sum()),
+        'ack_lost': int((1 - df.ack_ok).sum()),
+        'success_rate_%': 100 * df.success.mean(),
+        'negotiation_time_ms': 1000 * ok.negotiation_time_s.mean(),
+        'air_latency_ms': 1000 * ok.air_latency_s.mean(),
+    })
+per_run = pd.DataFrame(rows)
+cfg_order = ['base', 'allsps', 'persps', 'rcs', 'rcsrel']
+cfg_label = {'base': 'Mode 2 baseline', 'allsps': 'All SB-SPS',
+             'persps': 'Periodic SB-SPS', 'rcs': 'RCS (uniform PMF)',
+             'rcsrel': 'RCS + round-relax PMF'}
+per_run['config'] = pd.Categorical(per_run['config'], cfg_order, ordered=True)
+per_run = per_run.sort_values(['config', 'seed'])
+display(per_run.groupby('config', observed=True).agg(
+    seeds=('seed', 'count'),
+    sessions=('sessions', 'mean'),
+    success_mean=('success_rate_%', 'mean'),
+    success_std=('success_rate_%', 'std'),
+    neg_time_mean_ms=('negotiation_time_ms', 'mean'),
+    neg_time_std_ms=('negotiation_time_ms', 'std'),
+    air_ms=('air_latency_ms', 'mean'),
+    req_lost=('req_lost', 'mean'),
+    resp_lost=('resp_lost', 'mean'),
+    ack_lost=('ack_lost', 'mean'),
+).round({'success_mean': 1, 'success_std': 1, 'neg_time_mean_ms': 1,
+         'neg_time_std_ms': 1, 'air_ms': 1, 'req_lost': 1, 'resp_lost': 1,
+         'ack_lost': 1}))""")
+
+code("""# ---- session success rate and negotiation time, mean +/- std over seeds ----
+fig, axes = plt.subplots(1, 2, figsize=(13, 4.6))
+grouped = per_run.groupby('config', observed=True)
+x = np.arange(len(cfg_order))
+
+for ax, col, err, ylabel, title in [
+    (axes[0], 'success_rate_%', 'success_std', 'Session success rate (%)',
+     'Negotiation sessions completed per 300 s run'),
+    (axes[1], 'negotiation_time_ms', 'neg_time_std_ms',
+     'Mean negotiation time of successful sessions (ms)',
+     'Time from REQUEST emission to decoded ACK'),
+]:
+    mean = grouped[col].mean().values
+    std = grouped[col].std().values
+    ax.bar(x, mean, yerr=std, capsize=4, color='#4c72b0', alpha=0.85,
+           edgecolor='black', linewidth=0.6)
+    for xi, cfg in enumerate(cfg_order):        # individual seeds as dots
+        seeds = per_run[per_run.config == cfg]
+        ax.scatter([xi] * len(seeds), seeds[col], s=14, color='black',
+                   alpha=0.55, zorder=3, label='individual seed' if xi == 0 else None)
+    ax.set_xticks(x)
+    ax.set_xticklabels([cfg_label[c] for c in cfg_order], rotation=12, ha='right')
+    ax.set_ylabel(ylabel)
+    ax.set_title(title)
+    ax.grid(axis='y', alpha=0.3)
+axes[0].axhline(52.9, color='gray', ls='--', lw=0.8)
+axes[0].text(0.02, 54, 'single-seed reference (52.9 %)', fontsize=8, color='gray')
+fig.tight_layout()
+plt.show()
+
+print('air latency per config (mean over seeds, ms):')
+print(grouped['air_latency_ms'].mean().round(1).to_string())""")
+
+code("""# ---- paired view: same seed across configs ----
+fig, ax = plt.subplots(figsize=(9.5, 4.6))
+for seed, grp in per_run.groupby('seed'):
+    grp = grp.sort_values('config')
+    ax.plot(grp['config'].cat.codes, grp['negotiation_time_ms'],
+            color='gray', alpha=0.28, lw=0.9, marker='.', ms=4)
+mean = per_run.groupby('config', observed=True)['negotiation_time_ms'].mean()
+ax.plot(range(len(cfg_order)), mean.values, color='#c44e52', lw=2.4,
+        marker='o', ms=7, label='mean over 10 seeds')
+ax.set_xticks(range(len(cfg_order)))
+ax.set_xticklabels([cfg_label[c] for c in cfg_order], rotation=12, ha='right')
+ax.set_ylabel('Mean negotiation time of successful sessions (ms)')
+ax.set_title('Paired seeds: each grey line is one SUMO/ns-3 seed replayed under all configs')
+ax.grid(axis='y', alpha=0.3)
+ax.legend()
+fig.tight_layout()
+plt.show()""")
+
+code("""# ---- why rcsrel == rcs across seeds: the contention pool never saturates ----
+rows = []
+for cfg in ('rcs', 'rcsrel'):
+    for s in range(1, 11):
+        log = 'results/camp/%s_s%d/RcsContentionLog.txt' % (cfg, s)
+        df = pd.read_csv(log, header=None,
+                         names=['frame', 'time_s', 'contenders', 'winners',
+                                'scs_used', 'collided_sc'])
+        rows.append({'config': cfg, 'seed': s,
+                     'frames': len(df),
+                     'contenders': int(df.contenders.sum()),
+                     'winners': int(df.winners.sum()),
+                     'eliminated': int((df.contenders - df.winners).sum()),
+                     'scs_used_max': int(df.scs_used.max())})
+contention = pd.DataFrame(rows)
+summary = contention.groupby('config').agg(
+    contenders=('contenders', 'sum'), winners=('winners', 'sum'),
+    eliminations=('eliminated', 'sum'), frames=('frames', 'sum'))
+summary['contenders_per_frame'] = (summary.contenders / summary.frames).round(2)
+display(summary)
+
+a = pd.read_csv('results/camp/rcs_s5/RcsContentionLog.txt', header=None)
+b = pd.read_csv('results/camp/rcsrel_s5/RcsContentionLog.txt', header=None)
+d = (a[3] != b[3]) | (a[4] != b[4])
+print('contention frames that differ between the two PMFs (seed 5 only):')
+print('  frame, time_s, contenders, winners, scs_used, collided_sc')
+print('  rcs      :', a[d].values.tolist())
+print('  rcsrel   :', b[d].values.tolist())""")
+
+md("""## 9. Ten-seed findings
+
+1. **The single-seed conclusions survive the seed sweep.** Mode 2 sits at
+   **52.4 +/- 5.2 %** session success and **271.6 +/- 9.6 ms** negotiation
+   time, and neither SB-SPS variant separates from it (51.3 +/- 3.0 % /
+   51.1 +/- 3.5 %): the half-duplex ACK deafness is structural, exactly as
+   section 5 diagnosed on one seed. RCS holds its advantage on all ten
+   seeds: **67.2 +/- 5.2 %** success, **158.8 +/- 1.8 ms** negotiation
+   time, **13.8 ms** air latency - +14.8 points of success and -113 ms
+   with a 10x tighter seed-to-seed spread on the negotiation time.
+2. **The round-relax PMF is statistically indistinguishable from uniform
+   RCS at this operating point** (67.2 % / 158.8 ms / 13.8 ms - identical
+   means). Nine of the ten seeds are byte-identical; only seed 5 differs,
+   by 8 session rows.
+3. **Why: the contention pool never saturates at d = 0.3.** Each 10-ms
+   RCS frame offers 90 data SCs (18 data slots x 5 subchannels), while the
+   mean demand is ~5.0 contenders needing ~1-3 SCs each (~10 SCs). RCS
+   re-draws every contender's pick in every round and the transmission
+   positions depend only on the *ranks* of the final round's picks - and
+   on the final round the relaxed PMF is exactly uniform (skew = 0),
+   consuming the same RNG stream. Early-round differences can only
+   propagate through eliminations, and the campaign saw **one elimination
+   in 2.53 million contention events** (seed 5: 38 contenders, the last
+   one crossed the 90-SC budget under the skewed round-0 picks and
+   re-contended in the next frame).
+4. **The relaxation itself is verified at the pick level** (M = 4 probe,
+   trace d0.3_s1): with priority-aware + round-relax the round-0 picks of
+   four p5 contenders were 1,2,2,3 - clustered towards the p5 target
+   (p-1)/7 - versus 0,1,2,3 under the uniform PMF, relaxing to the
+   identical uniform mapping by the last round.
+5. **Where the PMF would matter**: saturated groups - higher vehicle
+   density (more contenders per frame), fewer subcarriers per frame
+   (smaller M, tighter ScPerFrame), or larger grants. At d = 0.3 the
+   contention is a formality, so no PMF - uniform, skewed, or relaxed -
+   can influence the outcome.""")
+
+
 
 def main() -> int:
     nb = nbformat.v4.new_notebook(cells=[nbformat.from_dict(c) for c in cells])
