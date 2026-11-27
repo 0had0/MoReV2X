@@ -75,6 +75,10 @@ NrV2XRcsContention::GetTypeId (void)
                    DoubleValue (0.18),
                    MakeDoubleAccessor (&NrV2XRcsContention::m_prioritySigma),
                    MakeDoubleChecker<double> (0.01))
+    .AddAttribute ("RoundRelax", "Priority-aware PMF relaxes smoothly from skewed (round 1) to uniform (last round)",
+                   BooleanValue (false),
+                   MakeBooleanAccessor (&NrV2XRcsContention::m_roundRelax),
+                   MakeBooleanChecker ())
     .AddAttribute ("OutputPath", "Folder of RcsContentionLog.txt; empty: no log",
                    StringValue (""),
                    MakeStringAccessor (&NrV2XRcsContention::m_outputPath),
@@ -87,6 +91,7 @@ NrV2XRcsContention::NrV2XRcsContention ()
   : m_scPerSlot (0),
     m_priorityAware (false),
     m_prioritySigma (0.18),
+    m_roundRelax (false),
     m_loss (0)
 {
   m_rng = CreateObject<UniformRandomVariable> ();
@@ -258,7 +263,7 @@ AlignSlotOffset (uint32_t groupStart, uint32_t pos, uint16_t neededScs, uint32_t
 }
 
 uint32_t
-NrV2XRcsContention::PickSubcarrier (uint32_t subcarriersPerGroup, uint8_t priority) const
+NrV2XRcsContention::PickSubcarrier (uint32_t subcarriersPerGroup, uint8_t priority, uint32_t round) const
 {
   if (!m_priorityAware || priority == 0 || subcarriersPerGroup <= 1)
     {
@@ -266,13 +271,22 @@ NrV2XRcsContention::PickSubcarrier (uint32_t subcarriersPerGroup, uint8_t priori
     }
   double target = (priority - 1.0) / 7.0;
   double invTwoSigmaSq = 0.5 / (m_prioritySigma * m_prioritySigma);
+  // RoundRelax: blend the priority-skewed PMF into a uniform PMF as the
+  // contention rounds advance: fully skewed at round 0, fully uniform at the
+  // last round. High priorities win early rounds; persistent conflicts are
+  // resolved by an increasingly uniform (fair) draw.
+  double skew = 1.0;
+  if (m_roundRelax && m_rounds > 1)
+    {
+      skew = 1.0 - (double) round / (m_rounds - 1);
+    }
   std::vector<double> cumulative (subcarriersPerGroup);
   double total = 0.0;
   for (uint32_t s = 0; s < subcarriersPerGroup; ++s)
     {
       double x = (s + 0.5) / subcarriersPerGroup;
       double diff = x - target;
-      total += std::exp (-diff * diff * invTwoSigmaSq) + 0.01;
+      total += skew * (std::exp (-diff * diff * invTwoSigmaSq) + 0.01) + (1.0 - skew);
       cumulative[s] = total;
     }
   double draw = m_rng->GetValue (0.0, total);
@@ -325,7 +339,7 @@ NrV2XRcsContention::Resolve (uint64_t frame)
         {
           if (alive[i])
             {
-              pick[i] = PickSubcarrier (m, contenders[i].priority);
+              pick[i] = PickSubcarrier (m, contenders[i].priority, round);
             }
         }
       // Every contender transmits and listens at the same time: decide on this round's picks

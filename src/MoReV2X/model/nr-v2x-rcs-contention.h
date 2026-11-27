@@ -98,7 +98,7 @@ private:
     uint16_t neededScs;
   };
 
-  uint32_t PickSubcarrier (uint32_t subcarriersPerGroup, uint8_t priority) const;
+  uint32_t PickSubcarrier (uint32_t subcarriersPerGroup, uint8_t priority, uint32_t round) const;
   void Resolve (uint64_t frame);
 
   uint32_t m_groups;           ///< J
@@ -112,6 +112,7 @@ private:
   double m_tonePower;          ///< dBm
   bool m_priorityAware;        ///< bias subcarrier selection towards lower indices for higher SL priorities
   double m_prioritySigma;      ///< normalized Gaussian width around target subcarrier rank
+  bool m_roundRelax;           ///< priority-aware PMF relaxes smoothly from skewed (round 1) to uniform (last round)
   std::string m_outputPath;
   Ptr<PropagationLossModel> m_loss;
   Ptr<UniformRandomVariable> m_rng;

@@ -377,6 +377,7 @@ main (int argc, char *argv[])
   double rcsTonePower = 23.0;
   bool rcsPriorityAware = false;
   double rcsPrioritySigma = 0.18;
+  bool rcsRoundRelax = false;
   uint32_t preemptionPriority = 0;
   std::string buildings = "";
   double sizeThreshold = 0.2;
@@ -419,6 +420,7 @@ main (int argc, char *argv[])
   cmd.AddValue ("RcsTonePower", "RCS: tone transmit power (dBm), RcsTone=power", rcsTonePower);
   cmd.AddValue ("RcsPriorityAware", "RCS: bias contention towards lower subcarriers for higher SL priorities", rcsPriorityAware);
   cmd.AddValue ("RcsPrioritySigma", "RCS: normalized spread for priority-aware subcarrier picks", rcsPrioritySigma);
+  cmd.AddValue ("RcsRoundRelax", "RCS: relax the priority-skewed PMF smoothly to uniform over the contention rounds", rcsRoundRelax);
   cmd.AddValue ("Urban", "TR 37.885 urban channel, buildings from <trace>/buildings.csv", urban);
   cmd.AddValue ("Buildings", "Buildings CSV, default <trace>/buildings.csv when --Urban", buildings);
   cmd.AddValue ("Jammer", "Wideband jammer: x,y,powerDbm,dutyCycle,periodMs,startS,stopS", jammer);
@@ -555,6 +557,7 @@ main (int argc, char *argv[])
       Config::SetDefault ("ns3::NrV2XRcsContention::TonePower", DoubleValue (rcsTonePower));
       Config::SetDefault ("ns3::NrV2XRcsContention::PriorityAware", BooleanValue (effectiveRcsPriority));
       Config::SetDefault ("ns3::NrV2XRcsContention::PrioritySigma", DoubleValue (rcsPrioritySigma));
+      Config::SetDefault ("ns3::NrV2XRcsContention::RoundRelax", BooleanValue (rcsRoundRelax));
       Config::SetDefault ("ns3::NrV2XRcsContention::OutputPath", StringValue (outputPath));
       Config::SetDefault ("ns3::NrV2XUePhy::CbrResourceRatio",
                           DoubleValue ((double) (rcsFrameSlots - rcsContentionSlots) / rcsFrameSlots));
