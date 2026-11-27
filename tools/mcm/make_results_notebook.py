@@ -58,6 +58,7 @@ messages, 102 negotiation sessions, one static RSU node at the junction):
 | baseline | CAM/EXEC SB-SPS, INTENT + negotiation dynamic | off | off | off |
 | A (all SPS) | SB-SPS for all 8 classes | on | on | on |
 | B (periodic SPS) | SB-SPS for CAM/INTENT/EXEC, dynamic for the negotiation classes | on | on | on |
+| C (RCS) | Repeated Contention Scheduling (Rolich et al., MAIN 2026) replaces Mode 2 sensing for every class: tone contention, Tf = 10 ms frames, 1 ms contention time, 1 group, 3 rounds, one transmission per packet | off | off | off |
 
 All classes carry the study's PPPP (3 negotiation, 4 execution, 5 CAM/INTENT),
 PDB (100 ms; TERM/CANCEL 500 ms) and blind retransmissions (2 on the
@@ -83,6 +84,7 @@ RUNS = {
     "baseline": ("results/mcm", "plain Mode 2"),
     "A: all SB-SPS": ("results/mcmA_allsps", "SB-SPS + reeval + preempt + prio-aware"),
     "B: periodic SB-SPS": ("results/mcmB_periodicsps", "periodic SPS, aperiodic dynamic + mechanisms"),
+    "C: RCS": ("results/mcmR_rcs", "Repeated Contention Scheduling, one transmission per packet"),
 }
 sessions = {label: pd.read_csv(os.path.join(d, "session_metrics.csv"))
             for label, (d, _c) in RUNS.items()}
@@ -134,7 +136,7 @@ data = [[("REQ", s.req_ok), ("RESP", s.resp_ok), ("ACK", s.ack_ok)] for s in ses
 x = np.arange(3)
 w = 0.25
 for i, (label, s) in enumerate(sessions.items()):
-    ax.bar(x + (i - 1) * w, [(s.req_ok == 0).sum(), (s.resp_ok == 0).sum(), (s.ack_ok == 0).sum()],
+    ax.bar(x + (i - (len(sessions) - 1) / 2) * w, [(s.req_ok == 0).sum(), (s.resp_ok == 0).sum(), (s.ack_ok == 0).sum()],
            w, label=label)
 ax.set_xticks(x, ["REQUEST lost", "RESPONSE lost", "ACK lost"])
 ax.set_ylabel("Sessions with the leg lost [count]")
@@ -195,7 +197,7 @@ for ax, metric, title, ylabel in [
     w = 0.25
     for i, (label, f) in enumerate(flows.items()):
         v = f.set_index("name").reindex(order)[metric]
-        ax.bar(x + (i - 1) * w, v, w, label=label)
+        ax.bar(x + (i - (len(flows) - 1) / 2) * w, v, w, label=label)
     ax.set_xticks(x, [o[:6] for o in order], rotation=30)
     ax.set_title(title)
     ax.set_ylabel(ylabel)
@@ -348,7 +350,21 @@ md("""## 6. Findings
    fidelity to the rules doc: raise `ack_latency` to >= 50 ms (still
    inside the 100-200 ms negotiation band), or disable blind
    retransmissions on RESPONSE, or both - then regenerate the trace and
-   replay.""")
+   replay.
+5. **RCS (run C) wins on both session metrics.** Session success
+   **67.6 %** (vs 52.9 / 52.9 / 52.0 %) and mean negotiation time
+   **160.6 ms** with only **14.4 ms** of air latency (vs ~271 ms /
+   ~122 ms for the Mode 2 runs). Two causes: (a) contention access
+   fires in the next 10 ms frame - median per-leg latency 2 ms versus
+   ~50 ms for Mode 2's sensing + 40 ms control-period pipeline; (b) one
+   transmission per packet leaves the cooperator's radio free when the
+   ACK arrives 20 ms after its single-slot RESPONSE, so half the
+   half-duplex deafness disappears (ACK legs lost 48 -> 23). The price:
+   a lost copy has no blind retransmission to fall back on - a new tail
+   of contention losses appears (RESPONSE 11, ACK 23 legs) and the
+   negotiation classes' per-pair PDR drops a few points (response
+   1.000 -> 0.939). Net for this traffic: RCS trades ~3 points of
+   per-copy PDR for -110 ms of session latency and +15 sessions.""")
 
 md("""## 7. Reading against the analytic study
 

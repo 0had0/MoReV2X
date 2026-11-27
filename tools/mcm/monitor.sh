@@ -52,6 +52,7 @@ render () {
   run_status results/mcm/           "baseline"
   run_status results/mcmA_allsps/   "run A"
   run_status results/mcmB_periodicsps/ "run B"
+  run_status results/mcmR_rcs/      "RCS"
   gate_status
   echo "-------------------------------------------------"
   echo "when a run is DONE: python3 tools/mcm/session_metrics.py \\"
