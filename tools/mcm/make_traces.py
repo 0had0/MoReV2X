@@ -16,8 +16,11 @@ Writes into --out:
                  static at the junction for the whole run.
   roles.csv      node_id,sumo_id,role,group,position  (role car or rsu)
   traffic.csv    node_id,time_s,flow,app_bytes,session_id  one row per logged
-                 message; session_id is empty for non-negotiation messages
-                 and lets the RLC keep the freshest SDU per session;
+                 message; session_id is empty for non-negotiation messages.
+                 REQUEST/RESPONSE/ACK/TERM/CANCEL and EXECUTION_STATUS carry
+                 their MCM session id (execution status is per-session, so
+                 EXEC also takes the RLC per-session flush path); it lets the
+                 RLC keep the freshest SDU per session;
                  flow indexes the rows of mcm_flows.csv
   mcm_flows.csv  the 23-column flows file of scratch/MCM.cc: one MCM message
                  class per row with the PPPP, PDB, RRI, scheduling, blind

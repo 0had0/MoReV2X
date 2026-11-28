@@ -82,13 +82,20 @@ def main():
     ns3_to_pool = read_node_map(os.path.join(args.results, "NodeMap.txt"))
     pool_to_ns3 = {p: n for n, p in ns3_to_pool.items()}
 
-    # 1. traffic.csv row -> ns-3 packet id: the k-th logged event of a
-    #    (node, flow) is sent by the k-th app packet of that pair
-    events = {}   # (pool_node, flow) -> [(time, size)]
+    # 1. traffic.csv row -> ns-3 packet id + session: the k-th logged event of a
+    #    (node, flow) is sent by the k-th app packet of that pair. Same-time
+    #    events keep file order on both sides (stable sort by time only), so the
+    #    zip gives each concurrent same-flow message its own packet id -- a
+    #    time-keyed dict would collapse a same-instant pair onto one pid and
+    #    attribute both sessions' legs to the surviving packet.
+    events = {}   # (pool_node, flow) -> [(time, size, session)]
     with open(os.path.join(args.trace, "traffic.csv")) as f:
         for row in csv.DictReader(f):
+            sess = row.get("session_id") or None
+            if sess is not None:
+                sess = int(sess)   # messages.jsonl carries session ids as ints
             events.setdefault((int(row["node_id"]), int(row["flow"])), []).append(
-                (float(row["time_s"]), int(row["app_bytes"])))
+                (float(row["time_s"]), int(row["app_bytes"]), sess))
     packets = {}  # (pool_node, flow) -> [(genTime, packetId)]
     t_max = 0.0
     for packet, ns3_node, flow, gen in read_tx_log(os.path.join(args.results, "AppTxLog.txt")):
@@ -99,13 +106,29 @@ def main():
         # only the events inside the simulated window were sent
         events[key] = [e for e in events[key] if e[0] <= t_max + 1e-9]
         packets.setdefault(key, [])
-        events[key].sort()
-        packets[key].sort()
+        events[key].sort(key=lambda e: e[0])    # stable: ties keep file order
+        packets[key].sort(key=lambda p: p[0])   # stable: ties keep send order
         if len(events[key]) != len(packets[key]):
             sys.exit("packet join mismatch for %s: %d events vs %d packets"
                      % (key, len(events[key]), len(packets[key])))
-    packet_of = {key: {round(t, 3): pid for (t, _s), (_g, pid) in zip(events[key], packets[key])}
-                 for key in events}
+    packet_of = {}        # (pool, flow) -> {round(t,3): pid}   legacy fallback
+    session_packets = {}  # (pool, flow) -> {session: {round(t,3): pid}}
+    for key in events:
+        by_time, by_session = {}, {}
+        for (t, _s, sess), (_g, pid) in zip(events[key], packets[key]):
+            by_time[round(t, 3)] = pid
+            if sess:
+                by_session.setdefault(sess, {})[round(t, 3)] = pid
+        packet_of[key] = by_time
+        session_packets[key] = by_session
+
+    def pid_for(pool, flow, session, t):
+        """Packet id of one logged message: session-attributed when the trace
+        carries session ids, legacy time-keyed otherwise."""
+        key = (pool, flow)
+        if session and session in session_packets.get(key, {}):
+            return session_packets[key][session].get(round(t, 3))
+        return packet_of.get(key, {}).get(round(t, 3))
 
     # 2. receptions: best decoded copy per (packet, rx)
     decoded = read_receptions(os.path.join(args.results, "ReceivedLog.txt"))
@@ -123,12 +146,11 @@ def main():
                 continue
             flow = FLOW_INDEX[m["msg_type"]]
             pool = rsu_pool if m["station"] == "RSU-intersection" else None
-            key = (pool, flow) if pool is not None else None
             if pool is None:
                 # vehicle-originated: find the pool node by station id via roles
                 continue
             legs.setdefault(m["session_id"], {}).setdefault(m["msg_type"], []).append(
-                (m["t"], packet_of.get(key, {}).get(round(m["t"], 3))))
+                (m["t"], pid_for(rsu_pool, flow, m["session_id"], m["t"])))
     # vehicle-originated legs need the station->pool map
     station_pool = {}
     with open(os.path.join(args.trace, "roles.csv")) as f:
@@ -142,9 +164,8 @@ def main():
             if m["msg_type"] not in ("RESPONSE", "ACKNOWLEDGMENT"):
                 continue
             flow = FLOW_INDEX[m["msg_type"]]
-            key = (station_pool[m["station"]], flow)
             legs.setdefault(m["session_id"], {}).setdefault(m["msg_type"], []).append(
-                (m["t"], packet_of.get(key, {}).get(round(m["t"], 3))))
+                (m["t"], pid_for(station_pool[m["station"]], flow, m["session_id"], m["t"])))
 
     # 4. session metrics
     rows, n_ok, n_total = [], 0, 0
