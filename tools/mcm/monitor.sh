@@ -57,7 +57,7 @@ campaign_status () {             # $1 = results root, $2 = label
     done=$((done+cfg_done))
     printf "  %-7s : %2d / 10 seeds done\n" "$cfg" "$cfg_done"
   done
-  running=$(pgrep -f "MCM --trace=traces/mcm_" 2>/dev/null | wc -l | tr -d ' ')
+  running=$(pgrep -f "scratch/MCM --trace=" 2>/dev/null | wc -l | tr -d ' ')
   if pgrep -f "tools/mcm/run_campaign.py" > /dev/null 2>&1; then
     printf "  driver  : RUNNING  (%s replay(s) active)\n" "$running"
   else
