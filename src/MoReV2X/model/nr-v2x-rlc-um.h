@@ -77,6 +77,7 @@ private:
 private:
   uint32_t m_maxTxBufferSize;
   bool m_keepOnlyNewestSdu; //!< a new SDU replaces the ones still waiting, logged in MacDropLog.txt
+  bool m_headIsInFlight; //!< the queue head is mid grant cycle (pushed back for a blind retx slot): its slots are announced, it may not be evicted (TS 38.321 5.22.1.4.2)
   uint64_t m_lastReportedHeadId; //!< packet id of the head SDU at the previous buffer report: a report of the same head is housekeeping, not new data
   uint32_t m_txBufferSize;
   std::vector < Ptr<Packet> > m_txBuffer;       // Transmission buffer

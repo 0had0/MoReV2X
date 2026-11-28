@@ -124,5 +124,35 @@ private:
   uint8_t m_txPerTb = 0; // transmissions per TB, 0 = MAC default
 };
 
+/**
+ * \brief Session identity of an MCM negotiation message (byte tag).
+ *
+ * Stamped by the application on messages that belong to a negotiation
+ * session (REQUEST, RESPONSE, ACKNOWLEDGMENT, TERMINATION, CANCELLATION).
+ * The RLC UM transmit side reads it to implement keep-newest PER SESSION
+ * on KeepOnlyNewestSdu channels: a new SDU evicts only the still-queued
+ * SDUs of the same session, so repeats of one session (R3/R4 re-requests)
+ * refresh it without destroying concurrent sessions' queued messages.
+ * Untagged SDUs on a KeepOnlyNewestSdu channel keep the classic whole-queue
+ * flush. Wire-invisible: the tag never crosses the air interface.
+ */
+class NrV2XSessionTag : public Tag
+{
+public:
+  NrV2XSessionTag ();
+  static TypeId GetTypeId (void);
+  virtual TypeId GetInstanceTypeId (void) const;
+  virtual uint32_t GetSerializedSize (void) const;
+  virtual void Serialize (TagBuffer i) const;
+  virtual void Deserialize (TagBuffer i);
+  virtual void Print (std::ostream &os) const;
+
+  void Set (uint32_t session);
+  uint32_t Get (void) const;
+
+private:
+  uint32_t m_session; //!< MCM negotiation session id; 0 = no session
+};
+
 } //namespace ns3
 #endif /* NR_V2X_TAG_H */

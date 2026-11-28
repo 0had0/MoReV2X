@@ -50,3 +50,8 @@ __pycache__/
 /docs/figures/rcs/
 /docs/figures/qos/
 /docs/notebooks/src/
+
+# local reference papers and analysis artifacts
+/docs/*.pdf
+/output.png
+.waf3-*/

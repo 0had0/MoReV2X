@@ -351,4 +351,54 @@ NrV2XTag::GetMcs (void) const
   return m_mcs;
 }
 
+NrV2XSessionTag::NrV2XSessionTag ()
+  : m_session (0)
+{
+}
+
+TypeId
+NrV2XSessionTag::GetTypeId (void){
+  static TypeId tid = TypeId ("ns3::NrV2XSessionTag")
+    .SetParent<Tag> ()
+    .SetGroupName ("MoReV2X")
+    .AddConstructor<NrV2XSessionTag> ()
+  ;
+  return tid;
+}
+TypeId
+NrV2XSessionTag::GetInstanceTypeId (void) const
+{
+  return GetTypeId ();
+}
+uint32_t
+NrV2XSessionTag::GetSerializedSize (void) const
+{
+  return 4;
+}
+void
+NrV2XSessionTag::Serialize (TagBuffer i) const
+{
+  i.WriteU32 (m_session);
+}
+void
+NrV2XSessionTag::Deserialize (TagBuffer i)
+{
+  m_session = i.ReadU32 ();
+}
+void
+NrV2XSessionTag::Print (std::ostream &os) const
+{
+  os << "session=" << m_session;
+}
+void
+NrV2XSessionTag::Set (uint32_t session)
+{
+  m_session = session;
+}
+uint32_t
+NrV2XSessionTag::Get (void) const
+{
+  return m_session;
+}
+
 }// namespace ns3
