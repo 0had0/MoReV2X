@@ -41,6 +41,32 @@ BIN = os.path.join(ROOT, "build/optimized/scratch/MCM")
 OUT = os.path.join(ROOT, "results/camp")
 RESOURCE_FLAGS = []          # e.g. ["--ChannelBW=10", "--SubChannel=12"]
 
+
+def check_binary_library_consistency():
+    """Refuse to run when the binary's ns-3 libraries resolve elsewhere.
+
+    .env exports DYLD_LIBRARY_PATH=$MOREV2X_BUILD, and dyld resolves that
+    directory before the binary's absolute install names. A stale library in
+    that directory silently shadows every freshly built binary (see
+    docs/known-issues/queue-mode-heap-corruption.md). Comparing the directory
+    each linked ns-3 library actually lives in with the binary's own directory
+    catches the mismatch before hours of results are produced against old code.
+    """
+    out = subprocess.run(["otool", "-L", BIN], capture_output=True, text=True, check=True).stdout
+    bindir = os.path.dirname(os.path.dirname(BIN))  # build/optimized
+    shadowed = []
+    for line in out.splitlines()[1:]:
+        path = line.strip().split(" (compatibility")[0].strip()
+        if "libns3.22-" in path and not path.startswith(bindir):
+            shadowed.append(path)
+    if shadowed:
+        raise SystemExit(
+            "run_campaign: %s links ns-3 libraries outside %s:\n  %s\n"
+            "DYLD_LIBRARY_PATH (set by .env) will shadow them with a possibly "
+            "stale library. Rebuild the binary/profile consistently or unset "
+            "DYLD_LIBRARY_PATH before running." % (BIN, bindir, "\n  ".join(shadowed[:4]))
+        )
+
 CONFIGS = {
     "base": [],
     "allsps": ["--ReEvaluation=1", "--Preemption=1", "--PriorityAware=1",
@@ -191,6 +217,7 @@ def status(seeds, configs, density):
 
 
 def main():
+    check_binary_library_consistency()
     ap = argparse.ArgumentParser()
     ap.add_argument("--seeds", default="1-10", help="e.g. 1-10 or 1,2,5")
     ap.add_argument("--configs", default=",".join(CONFIGS),
