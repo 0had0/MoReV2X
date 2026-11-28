@@ -43,19 +43,20 @@ import xml.etree.ElementTree as ET
 # Priorities are the study's PPPP (3 negotiation, 4 execution, 5 CAM/intent);
 # blind retransmissions match the BLER study: 2 retx (K = 3 attempts) for the
 # negotiation classes, none for the periodic broadcasts.
-# keep_newest is 1 everywhere: the Mode 2/RCS MAC sizes grants from the whole
-# BSR queue (one SDU per TB) and only the keep-only-newest flush removes
-# PDB-expired heads - multi-SDU queues jam (oversize drops + head blocking),
-# so the transactional negotiation legs must keep it too.
+# keep_newest: 1 for the periodic state broadcasts (freshness by replacement),
+# 0 for the transactional negotiation legs: the LCG-aware Mode 2 MAC now sizes
+# grants from the head SDU, discards PDB-expired SDUs (TS 38.321 5.22.1.3) and
+# drains multi-SDU queues one head per grant (5.22.1.4), so simultaneous
+# negotiation sessions no longer overwrite each other's queued messages.
 FLOW_CLASSES = [
     ("CAM",           "cam",           5, 100, "sps",     0, 200, 1),
     ("INTENT",        "intent",        5, 100, "dynamic", 0, 329, 1),
     ("EXECUTION_STATUS", "execution",  4, 100, "sps",     0, 329, 1),
-    ("REQUEST", "request", 3, 100, "dynamic", 2, 608, 1),
-    ("RESPONSE", "response", 3, 100, "dynamic", 2, 190, 1),
-    ("ACKNOWLEDGMENT", "acknowledgment", 3, 100, "dynamic", 2, 190, 1),
-    ("TERMINATION", "termination", 3, 500, "dynamic", 2, 190, 1),
-    ("CANCELLATION", "cancellation", 3, 500, "dynamic", 2, 190, 1),
+    ("REQUEST", "request", 3, 100, "dynamic", 2, 608, 0),
+    ("RESPONSE", "response", 3, 100, "dynamic", 2, 190, 0),
+    ("ACKNOWLEDGMENT", "acknowledgment", 3, 100, "dynamic", 2, 190, 0),
+    ("TERMINATION", "termination", 3, 500, "dynamic", 2, 190, 0),
+    ("CANCELLATION", "cancellation", 3, 500, "dynamic", 2, 190, 0),
 ]
 
 

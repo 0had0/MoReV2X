@@ -1443,7 +1443,16 @@ NrV2XUeMac::V2XSelectResources (uint32_t frameNo, uint32_t subframeNo, double pd
          
    V2XSidelinkGrant V2XGrant;
 
-   NS_ASSERT_MSG(pdb < m_maxPDB, "Current implementation allows only PDB values smaller than 110 ms");
+   // The selection and sensing windows of this implementation are bounded by
+   // m_maxPDB (110 ms). A configured PDB at or above that (the 500 ms of the
+   // negotiation termination/cancellation legs) is capped for resource
+   // selection only: the packet's real PDB is only longer, so nothing that
+   // would have met it is dropped or rescheduled late because of the cap.
+   if (pdb >= m_maxPDB)
+     {
+       NS_LOG_WARN ("V2XSelectResources: capping selection PDB " << pdb << " ms down to " << (m_maxPDB - 1) << " ms");
+       pdb = m_maxPDB - 1;
+     }
 
 
 //   NS_LOG_UNCOND("PDB " << pdb << " node " << m_rnti);
@@ -2570,17 +2579,35 @@ NrV2XUeMac::DoSubframeIndication (uint32_t frameNo, uint32_t subframeNo)
        {
 	 if (!(itBsr == m_slBsrReceived.end () || (*itBsr).second.txQueueSize == 0) && !(*itBsr).second.alreadyUESelected)
          {
-           // A packet larger than the whole channel can carry never fits a reservation: every slot would
-           // trigger a size reselection and the packet would stay queued for ever. Drop it.
-           if (m_NRamc->GetSlMaxTbSize (m_slGrantMcs, m_nsubCHsize, m_BW_RBs) < (*itBsr).second.txQueueSize + RLC_UM_HEADER_BYTES)
+           // Head-of-queue sizing (TS 38.321 §5.22.1.4): a grant serves the head
+           // SDU, not the whole RLC queue. For single-SDU queues the min() below
+           // collapses to txQueueSize + RLC_UM_HEADER_BYTES (the V2X tag's packet
+           // size overestimates the head by its fixed header allowance), keeping
+           // the legacy arithmetic bit-identical.
+           uint32_t oversizeBytes = (*itBsr).second.txQueueSize + RLC_UM_HEADER_BYTES;
+           if ((*itBsr).second.V2XPacketSize > 0)
+             {
+               oversizeBytes = std::min ((uint32_t) ((*itBsr).second.V2XPacketSize + RLC_UM_HEADER_BYTES), oversizeBytes);
+             }
+           // A head SDU larger than the whole channel can carry never fits a
+           // reservation: every slot would trigger a size reselection and the
+           // SDU would stay queued for ever. Drop it.
+           if (m_NRamc->GetSlMaxTbSize (m_slGrantMcs, m_nsubCHsize, m_BW_RBs) < oversizeBytes)
            {
              DiscardQueuedPacket (itBsr, "oversize");
            }
          }
 	 if (!(itBsr == m_slBsrReceived.end () || (*itBsr).second.txQueueSize == 0) && !(*itBsr).second.alreadyUESelected) //that is, if UE needs to transmit new data
-         {    
+         {
            NS_LOG_INFO (this << " SL BSR size=" << m_slBsrReceived.size ());
-           if (!poolIt->second.m_V2X_grant_received || ((*itBsr).second.V2XMessageType == 0x01 && (*itBsr).second.isNewV2X))
+           // A grant cycle whose first TB already went out (TxIndex > 1) must run
+           // to its last blind-retransmission slot: the announced slots are
+           // reserved and the remaining slots carry the same TB (TS 38.321
+           // 5.22.1.4.2). Replacing the grant mid-cycle abandons those slots.
+           bool grantCycleInFlight = poolIt->second.m_V2X_grant_received
+               && poolIt->second.m_currentV2XGrant.m_TxIndex > 1;
+           if (!grantCycleInFlight
+               && (!poolIt->second.m_V2X_grant_received || ((*itBsr).second.V2XMessageType == 0x01 && (*itBsr).second.isNewV2X)))
            {
              (*itBsr).second.isNewV2X = false;
              V2XSidelinkGrant processedV2Xgrant;
@@ -2638,7 +2665,15 @@ NrV2XUeMac::DoSubframeIndication (uint32_t frameNo, uint32_t subframeNo)
          NS_LOG_DEBUG("Reservation delay (next tx) = " << ReTxReservationDelay << " ms, PDB = " << itBsr->second.V2XPdb << " ms");
 
          uint16_t TBlen_subCH, TBLen_RBs;
-    	 poolIt->second.m_currentV2XGrant.m_tbSize = m_NRamc->GetSlSubchAndTbSizeFromMcs ((*itBsr).second.txQueueSize + RLC_UM_HEADER_BYTES, poolIt->second.m_currentV2XGrant.m_mcs, m_nsubCHsize, m_BW_RBs, &TBlen_subCH, &TBLen_RBs) / 8;
+         // Head-of-queue sizing (TS 38.321 5.22.1.4): the TB must carry the head
+         // SDU, not the aggregate RLC queue. min() keeps the legacy single-SDU
+         // request (txQueueSize + RLC_UM_HEADER_BYTES) bit-identical.
+         uint32_t grantBytes = (*itBsr).second.txQueueSize + RLC_UM_HEADER_BYTES;
+         if ((*itBsr).second.V2XPacketSize > 0)
+           {
+             grantBytes = std::min ((uint32_t) ((*itBsr).second.V2XPacketSize + RLC_UM_HEADER_BYTES), grantBytes);
+           }
+    	 poolIt->second.m_currentV2XGrant.m_tbSize = m_NRamc->GetSlSubchAndTbSizeFromMcs (grantBytes, poolIt->second.m_currentV2XGrant.m_mcs, m_nsubCHsize, m_BW_RBs, &TBlen_subCH, &TBLen_RBs) / 8;
          TB_RBs  = TBLen_RBs;
          NS_LOG_DEBUG("Allocated " << poolIt->second.m_currentV2XGrant.m_tbSize << " B, with " <<  (*itBsr).second.txQueueSize << " B in the queue. PSSCH length = " << TBLen_RBs << " RBs, reservation is " << poolIt->second.m_currentV2XGrant.m_grantTransmissions[1].m_rbLenPssch << " RBs");
 
@@ -2826,7 +2861,14 @@ NrV2XUeMac::DoSubframeIndication (uint32_t frameNo, uint32_t subframeNo)
 	   (*itBsr).second.alreadyUESelected = true; //FIXME please change the name of this member
            //Compute the TB size
            uint16_t TBlen_subCH, TBLen_RBs;
-    	   poolIt->second.m_currentV2XGrant.m_tbSize = m_NRamc->GetSlSubchAndTbSizeFromMcs ((*itBsr).second.txQueueSize + RLC_UM_HEADER_BYTES, poolIt->second.m_currentV2XGrant.m_mcs, m_nsubCHsize, m_BW_RBs, &TBlen_subCH, &TBLen_RBs) / 8;
+           // Head-of-queue sizing (TS 38.321 5.22.1.4): serve the head SDU, not
+           // the aggregate queue; bit-identical for single-SDU queues (min()).
+           uint32_t grantBytes = (*itBsr).second.txQueueSize + RLC_UM_HEADER_BYTES;
+           if ((*itBsr).second.V2XPacketSize > 0)
+             {
+               grantBytes = std::min ((uint32_t) ((*itBsr).second.V2XPacketSize + RLC_UM_HEADER_BYTES), grantBytes);
+             }
+    	   poolIt->second.m_currentV2XGrant.m_tbSize = m_NRamc->GetSlSubchAndTbSizeFromMcs (grantBytes, poolIt->second.m_currentV2XGrant.m_mcs, m_nsubCHsize, m_BW_RBs, &TBlen_subCH, &TBLen_RBs) / 8;
  	//   poolIt->second.m_currentV2XGrant.m_tbSize = m_amc->GetUlTbSizeFromMcs ((int) poolIt->second.m_currentV2XGrant.m_mcs, (int) poolIt->second.m_currentV2XGrant.m_rbLenPssch) / 8;
            NS_LOG_DEBUG("Allocated " << poolIt->second.m_currentV2XGrant.m_tbSize << " B, with " <<  (*itBsr).second.txQueueSize << " B in the queue. PSSCH length = " << TBLen_RBs << " RBs, reservation is " << poolIt->second.m_currentV2XGrant.m_grantTransmissions[1].m_rbLenPssch << " RBs");
             
@@ -3238,24 +3280,28 @@ NrV2XUeMac::DoSubframeIndication (uint32_t frameNo, uint32_t subframeNo)
 		       NS_LOG_LOGIC("already UE SELECTED");
 	               (*itBsr).second.alreadyUESelected = false;
                      }
-		     if ((*itBsr).second.txQueueSize >= bytesForThisLc - rlcOverhead)
+		     // TS 38.321 5.22.1.4: one grant cycle serves the head SDU of the
+		     // queue. Blind retransmission slots (harqId = 1) re-serve the same SDU
+		     // (the RLC pushed it back), so the queue bookkeeping is untouched. On
+		     // the last slot (harqId = 0) the head SDU is consumed for good: account
+		     // exactly the bytes it occupied. For single-SDU queues servedBytes equals
+		     // txQueueSize and the queue clears exactly as before; with queued SDUs
+		     // the remainder stays reported until the RLC re-reports it.
+		     if (poolIt->second.m_currentV2XGrant.m_TxIndex < poolIt->second.m_currentV2XGrant.m_grantTransmissions.size())
 		     {
-                       NS_FATAL_ERROR("NrV2XUeMac: (*itBsr).second.txQueueSize >= bytesForThisLc - rlcOverhead should never happen");
-		       (*itBsr).second.txQueueSize -= bytesForThisLc - rlcOverhead;
+		       poolIt->second.m_currentV2XGrant.m_TxIndex += 1;
+		       NS_LOG_INFO("Not clearing the txQueue, there is a blind re-transmission " << (*itBsr).second.txQueueSize);
 		     }
 		     else
 		     {
-                       if (poolIt->second.m_currentV2XGrant.m_TxIndex < poolIt->second.m_currentV2XGrant.m_grantTransmissions.size())
-                       {
-                         poolIt->second.m_currentV2XGrant.m_TxIndex += 1;
-                         NS_LOG_INFO("Not clearing the txQueue, there is a blind re-transmission " << (*itBsr).second.txQueueSize);
-                       }
-                       else
-                       {
-                         poolIt->second.m_currentV2XGrant.m_TxIndex = 1;
-                         (*itBsr).second.txQueueSize = 0; 
-                         NS_LOG_INFO("Clearing the txQueue " << (*itBsr).second.txQueueSize);
-                       }
+		       uint32_t servedBytes = std::min (bytesForThisLc - rlcOverhead, (*itBsr).second.txQueueSize);
+		       if ((*itBsr).second.V2XPacketSize > 0)
+		         {
+		           servedBytes = std::min ((uint32_t) ((*itBsr).second.V2XPacketSize + rlcOverhead), (*itBsr).second.txQueueSize);
+		         }
+		       poolIt->second.m_currentV2XGrant.m_TxIndex = 1;
+		       (*itBsr).second.txQueueSize = ((*itBsr).second.txQueueSize > servedBytes) ? ((*itBsr).second.txQueueSize - servedBytes) : 0;
+		       NS_LOG_INFO("Last tx of the reservation: served " << servedBytes << " B, remaining queue " << (*itBsr).second.txQueueSize);
 		     }
 		   }
 		 } //end if ((bytesForThisLc > 7..
@@ -3468,6 +3514,9 @@ NrV2XUeMac::CheckPreemption (SidelinkCommResourcePool::SubframeInfo currentSF, s
   SidelinkCommResourcePool::SubframeInfo genTimeSF = SimulatorTimeToSubframe (Seconds (pktParams.V2XGenTime), m_slotDuration);
   double elapsed = SubtractFrames (currentSF.frameNo+1, genTimeSF.frameNo, currentSF.subframeNo+1, genTimeSF.subframeNo) * m_slotDuration;
   double newPDB = pktParams.V2XPdb - elapsed;
+  // Same cap as V2XSelectResources: the sensing windows of this
+  // implementation are bounded by m_maxPDB (110 ms).
+  newPDB = std::min (newPDB, (double) (m_maxPDB - 1));
   if (newPDB < 2 * m_slotDuration)
     {
       return;
@@ -3958,6 +4007,9 @@ NrV2XUeMac::ReEvaluateResources (SidelinkCommResourcePool::SubframeInfo currentS
    double ElapsedTime;
    ElapsedTime = SubtractFrames(currentSF.frameNo+1, genTimeSF.frameNo, currentSF.subframeNo+1, genTimeSF.subframeNo)*m_slotDuration; //Expressed in ms
    double newPDB = pktParams.V2XPdb - ElapsedTime;
+   // Same cap as V2XSelectResources: the sensing windows of this
+   // implementation are bounded by m_maxPDB (110 ms).
+   newPDB = std::min (newPDB, (double) (m_maxPDB - 1));
    NS_LOG_DEBUG("Elapsed time = " << ElapsedTime << " ms. PDB = " << pktParams.V2XPdb << " ms. New PDB = " << newPDB << " ms");
 
 //  uint16_t totalLength = (uint32_t)( currentV2Xgrant.m_rbLenPscch + currentV2Xgrant.m_rbLenPssch); //Mode 4

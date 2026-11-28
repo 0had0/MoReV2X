@@ -63,11 +63,21 @@ private:
 
   void ReassembleAndDeliver (Ptr<Packet> packet);
 
+  /**
+   * TS 38.321 §5.22.1.3 (SL MAC): for queue-mode logical channels
+   * (!m_keepOnlyNewestSdu), discard the SL SDUs still queued whose packet
+   * delay budget has already elapsed, logging each drop to MacDropLog.txt
+   * with reason "pdb-expired". KeepOnlyNewestSdu flows implement freshness
+   * by replacement and are left untouched.
+   */
+  void DiscardExpiredSdus (void);
+
   void DoReportBufferNistStatus ();
 
 private:
   uint32_t m_maxTxBufferSize;
   bool m_keepOnlyNewestSdu; //!< a new SDU replaces the ones still waiting, logged in MacDropLog.txt
+  uint64_t m_lastReportedHeadId; //!< packet id of the head SDU at the previous buffer report: a report of the same head is housekeeping, not new data
   uint32_t m_txBufferSize;
   std::vector < Ptr<Packet> > m_txBuffer;       // Transmission buffer
   std::map <uint16_t, Ptr<Packet> > m_rxBuffer; // Reception buffer
