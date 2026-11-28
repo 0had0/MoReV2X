@@ -40,9 +40,16 @@ void RegisterRris (const NodeContainer &ues, const std::set<double> &rris);
 /**
  * Activates the bearer on every UE at activation and installs a UDP sink on its port, running
  * from activation to sinkStop. The TFT is bidirectional.
+ *
+ * keepOnlyNewest selects the RLC queue policy of this flow's sidelink bearer on every UE:
+ * true  - a new SDU flushes the ones still waiting (state announcements: freshness over
+ *         completeness, bounds the queue under load);
+ * false - SDUs queue normally (transactional messages: every SDU is unique and must survive
+ *         concurrent arrivals, e.g. the legs of simultaneous negotiation sessions).
  */
 void Activate (Ptr<NistLteProseHelper> prose, const NetDeviceContainer &ueDevs, const NodeContainer &ues,
-               const Bearer &bearer, Time activation, Time sinkStop);
+               const Bearer &bearer, Time activation, Time sinkStop,
+               bool keepOnlyNewest = true);
 
 } // namespace flowbearers
 } // namespace ns3

@@ -46,32 +46,37 @@ run_status () {                  # $1 = results dir, $2 = label
   printf "  %-8s: running  t=%5s / 300 s  (%3s %%)\n" "$label" "$t" "$pct"
 }
 
-campaign_status () {
-  local total=50 done=0 running
+campaign_status () {             # $1 = results root, $2 = label
+  local root=$1 label=$2 total=50 done=0 running
+  [ -d "$root" ] || return 0
   for cfg in base allsps persps rcs rcsrel; do
     local cfg_done=0
     for s in 1 2 3 4 5 6 7 8 9 10; do
-      [ -f "results/camp/${cfg}_s${s}/.done" ] && cfg_done=$((cfg_done+1))
+      [ -f "${root}/${cfg}_s${s}/.done" ] && cfg_done=$((cfg_done+1))
     done
     done=$((done+cfg_done))
     printf "  %-7s : %2d / 10 seeds done\n" "$cfg" "$cfg_done"
   done
-  running=$(pgrep -f "MCM --trace=traces/mcm_d0.3" 2>/dev/null | wc -l | tr -d ' ')
+  running=$(pgrep -f "MCM --trace=traces/mcm_" 2>/dev/null | wc -l | tr -d ' ')
   if pgrep -f "tools/mcm/run_campaign.py" > /dev/null 2>&1; then
     printf "  driver  : RUNNING  (%s replay(s) active)\n" "$running"
   else
     printf "  driver  : not running  (%s replay(s) active)\n" "$running"
   fi
   printf "  TOTAL   : %d / %d runs done\n" "$done" "$total"
-  if [ -f results/camp/campaign.log ]; then
-    printf "  last log: %s\n" "$(tail -1 results/camp/campaign.log)"
+  if [ -f "${root}/campaign.log" ]; then
+    printf "  last log: %s\n" "$(tail -1 "${root}/campaign.log")"
   fi
 }
 
 render () {
   echo "MCM adapter status  $(date '+%H:%M:%S')"
   echo "-------------------------------------------------"
-  campaign_status
+  echo "campaign 1 (d0.3, 20 MHz, 10-RB subchannels):"
+  campaign_status results/camp "d0.3"
+  echo "-------------------------------------------------"
+  echo "campaign 2 (d0.6, 10 MHz, 12-RB subchannels):"
+  campaign_status results/camp_d0.6_bw10 "d0.6"
   echo "-------------------------------------------------"
   echo "single-seed reference runs (d0.3_s1):"
   run_status results/mcm/           "baseline"

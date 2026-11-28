@@ -185,6 +185,7 @@ public:
      */
     bool DeleteSidelinkRadioBearer (uint32_t src, uint32_t group);
     
+  public:
     /**
      * Return the radio bearer for the given group
      * \return The radio bearer for the given group
@@ -196,7 +197,7 @@ public:
      * \return The transmit radio bearer for the given group
      */
     Ptr<LteSidelinkRadioBearerInfo> GetSidelinkRadioBearer (uint32_t group);
-
+  protected:
     /**
      * Add applications depending on the interest (monitoring or announcing)
      * \param apps applicatiosn IDs to be added

@@ -19,6 +19,10 @@ Resumable: every replay is skipped when its .done marker exists.
   .venv/bin/python tools/mcm/run_campaign.py --seeds 1,2        # seed subset
   .venv/bin/python tools/mcm/run_campaign.py --configs rcsrel   # config subset
   .venv/bin/python tools/mcm/run_campaign.py --status           # progress table
+
+Saturation campaign (higher density, tighter pool):
+  .venv/bin/python tools/mcm/run_campaign.py --density 0.6 \\
+      --channel-bw 10 --subchannel 12 --out-root results/camp_d0.6_bw10
 """
 
 import argparse
@@ -35,6 +39,7 @@ MCS = "/Users/hadih/Documents/MCS-Smart-Intersection"
 SUMO_HOME = "/Users/hadih/Documents/groupcast-adaptation-ns3/sumo"
 BIN = os.path.join(ROOT, "build/optimized/scratch/MCM")
 OUT = os.path.join(ROOT, "results/camp")
+RESOURCE_FLAGS = []          # e.g. ["--ChannelBW=10", "--SubChannel=12"]
 
 CONFIGS = {
     "base": [],
@@ -148,7 +153,7 @@ def replay(cfg, seed, density, duration):
     t0 = time.time()
     extra = [a.format(trace=trace) for a in CONFIGS[cfg]]
     cmd = [BIN, "--trace=" + trace, "--simTime=%d" % duration, "--Urban=1",
-           "--seed=%d" % seed, "--out=" + out + "/"] + extra
+           "--seed=%d" % seed, "--out=" + out + "/"] + extra + RESOURCE_FLAGS
     try:
         subprocess.run(cmd, cwd=ROOT, check=True, capture_output=True)
         subprocess.run([sys.executable, "tools/mcm/session_metrics.py",
@@ -197,7 +202,20 @@ def main():
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--gzip-done", action="store_true",
                     help="compress raw logs of finished runs only")
+    ap.add_argument("--out-root", default="results/camp",
+                    help="results folder, e.g. results/camp_d0.6_bw10")
+    ap.add_argument("--channel-bw", type=float, default=None,
+                    help="sidelink bandwidth in MHz (default: 20)")
+    ap.add_argument("--subchannel", type=int, default=None,
+                    help="subchannel size in RBs (default: 10)")
     args = ap.parse_args()
+
+    global OUT, RESOURCE_FLAGS
+    OUT = os.path.join(ROOT, args.out_root)
+    if args.channel_bw is not None:
+        RESOURCE_FLAGS.append("--ChannelBW=%g" % args.channel_bw)
+    if args.subchannel is not None:
+        RESOURCE_FLAGS.append("--SubChannel=%d" % args.subchannel)
 
     seeds = parse_seeds(args.seeds)
     configs = [c for c in args.configs.split(",") if c in CONFIGS]

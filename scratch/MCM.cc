@@ -89,6 +89,8 @@ struct FlowSpec
   double pdb;           // ms
   double per;
   bool gbr;
+  bool keepNewest = true;  // RLC queue policy: newest SDU flushes the waiting ones (state flows);
+                           // transactional flows (negotiation legs) queue normally
   std::set<std::string> roles;
   double share;         // fraction of the nodes with one of the roles that run the flow
   std::string model;    // periodic | aperiodic | event
@@ -114,7 +116,7 @@ std::vector<FlowSpec>
 ReadFlows (const std::string &path)
 {
   // name,pqi,priority,pdb_ms,per,gbr,roles,share,model,period_ms,exp_mean_ms,event_rate,burst,
-  // burst_interval_ms,sizes,size_probs,reservation_size,rri_ms,scheduling,stack_delay_ms,stack_jitter_ms,retx
+  // burst_interval_ms,sizes,size_probs,reservation_size,rri_ms,scheduling,stack_delay_ms,stack_jitter_ms,retx[,keep_newest]
   std::ifstream file (path.c_str ());
   NS_ABORT_MSG_IF (!file.is_open (), "Flows file not found: " << path);
   std::vector<FlowSpec> flows;
@@ -127,7 +129,8 @@ ReadFlows (const std::string &path)
           continue;
         }
       std::vector<std::string> f = Split (line, ',');
-      NS_ABORT_MSG_IF (f.size () != 22, "Expected 22 columns in " << path << ", got " << f.size () << ": " << line);
+      NS_ABORT_MSG_IF (f.size () != 22 && f.size () != 23,
+                       "Expected 22 or 23 columns in " << path << ", got " << f.size () << ": " << line);
       FlowSpec spec;
       spec.name = f[0];
       spec.pqi = std::stoul (f[1]);
@@ -161,6 +164,9 @@ ReadFlows (const std::string &path)
       spec.stackDelayMs = std::stod (f[19]);
       spec.stackJitterMs = std::stod (f[20]);
       spec.retx = std::stoul (f[21]);
+      // 23rd column (optional): keep_newest, 0 = queue normally (transactional negotiation legs).
+      // Compare the first character only: the last field of a CRLF-terminated line ends with '\r'.
+      spec.keepNewest = (f.size () < 23) || (f[22].compare (0, 1, "0") != 0);
       NS_ABORT_MSG_IF (spec.retx > 2, "flow " << f[0] << ": at most 2 blind retransmissions");
       NS_ABORT_MSG_IF (spec.priority < 1 || spec.priority > 8, "priority goes from 1 to 8 in flow " << spec.name);
       NS_ABORT_MSG_IF (spec.pdb > spec.rriMs, "flow " << spec.name << ": the PDB must not exceed the RRI");
@@ -720,7 +726,8 @@ main (int argc, char *argv[])
       flowMap << k << "," << flows[k].name << "," << flows[k].pqi << "," << (int) flows[k].priority << "," << flows[k].pdb
               << "," << flows[k].per << "," << flows[k].gbr << "," << (flows[k].sps ? "sps" : "dynamic") << ","
               << flows[k].rriMs << "," << flows[k].l2 << "," << flows[k].retx << "\n";
-      flowbearers::Activate (proseHelper, ueDevs, ues, bearer, Seconds (0.001), Seconds (simTime + 0.9));
+      flowbearers::Activate (proseHelper, ueDevs, ues, bearer, Seconds (0.001), Seconds (simTime + 0.9),
+                             flows[k].keepNewest);
     }
   flowMap.close ();
 

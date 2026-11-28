@@ -17,9 +17,11 @@ Writes into --out:
   roles.csv      node_id,sumo_id,role,group,position  (role car or rsu)
   traffic.csv    node_id,time_s,flow,app_bytes  one row per logged message;
                  flow indexes the rows of mcm_flows.csv
-  mcm_flows.csv  the 22-column flows file of scratch/MCM.cc: one MCM message
-                 class per row with the PPPP, PDB, RRI, scheduling and blind
-                 retransmissions of the study
+  mcm_flows.csv  the 23-column flows file of scratch/MCM.cc: one MCM message
+                 class per row with the PPPP, PDB, RRI, scheduling, blind
+                 retransmissions and the RLC queue policy of the study
+                 (keep_newest: 1 for the state broadcasts, 0 for the
+                 transactional negotiation legs - see KeepOnlyNewestSdu)
   buildings.csv  id,x0 y0 x1 y1 ...  four corner blocks around the junction
                  (TR 37.885 urban NLOSv), read by --Urban of scratch/MCM.cc
   meta.json      node counts, duration, class map, per-class message counts
@@ -34,31 +36,35 @@ import shutil
 import sys
 import xml.etree.ElementTree as ET
 
-# flow index -> class parameters of scratch/MCM.cc (22 columns, see ReadFlows):
+# flow index -> class parameters of scratch/MCM.cc (23 columns, see ReadFlows):
 # name,pqi,priority,pdb_ms,per,gbr,roles,share,model,period_ms,exp_mean_ms,
 # event_rate,burst,burst_interval_ms,sizes,size_probs,reservation_size,rri_ms,
-# scheduling,stack_delay_ms,stack_jitter_ms,retx
+# scheduling,stack_delay_ms,stack_jitter_ms,retx,keep_newest
 # Priorities are the study's PPPP (3 negotiation, 4 execution, 5 CAM/intent);
 # blind retransmissions match the BLER study: 2 retx (K = 3 attempts) for the
 # negotiation classes, none for the periodic broadcasts.
+# keep_newest is 1 everywhere: the Mode 2/RCS MAC sizes grants from the whole
+# BSR queue (one SDU per TB) and only the keep-only-newest flush removes
+# PDB-expired heads - multi-SDU queues jam (oversize drops + head blocking),
+# so the transactional negotiation legs must keep it too.
 FLOW_CLASSES = [
-    ("CAM",           "cam",           5, 100, "sps",     0, 200),
-    ("INTENT",        "intent",        5, 100, "dynamic", 0, 329),
-    ("EXECUTION_STATUS", "execution",  4, 100, "sps",     0, 329),
-    ("REQUEST",       "request",       3, 100, "dynamic", 2, 608),
-    ("RESPONSE",      "response",      3, 100, "dynamic", 2, 190),
-    ("ACKNOWLEDGMENT", "acknowledgment", 3, 100, "dynamic", 2, 190),
-    ("TERMINATION",   "termination",   3, 500, "dynamic", 2, 190),
-    ("CANCELLATION",  "cancellation",  3, 500, "dynamic", 2, 190),
+    ("CAM",           "cam",           5, 100, "sps",     0, 200, 1),
+    ("INTENT",        "intent",        5, 100, "dynamic", 0, 329, 1),
+    ("EXECUTION_STATUS", "execution",  4, 100, "sps",     0, 329, 1),
+    ("REQUEST", "request", 3, 100, "dynamic", 2, 608, 1),
+    ("RESPONSE", "response", 3, 100, "dynamic", 2, 190, 1),
+    ("ACKNOWLEDGMENT", "acknowledgment", 3, 100, "dynamic", 2, 190, 1),
+    ("TERMINATION", "termination", 3, 500, "dynamic", 2, 190, 1),
+    ("CANCELLATION", "cancellation", 3, 500, "dynamic", 2, 190, 1),
 ]
 
 
-def flow_row(idx, name, pppp, pdb_ms, scheduling, retx, size):
+def flow_row(idx, name, pppp, pdb_ms, scheduling, retx, size, keep_newest):
     model = "periodic" if scheduling == "sps" else "event"
     period = 100 if scheduling == "sps" else 0
     rri = max(pdb_ms, 100)
     return [name, 20 + pppp, pppp, pdb_ms, 0.5, 0, "car|rsu", 1.0, model,
-            period, 0, 0, 0, 0, size, 1.0, size, rri, scheduling, 0, 0, retx]
+            period, 0, 0, 0, 0, size, 1.0, size, rri, scheduling, 0, 0, retx, keep_newest]
 
 
 def junction_position(net_file):
@@ -194,9 +200,10 @@ def main():
         writer.writerow(["name", "pqi", "priority", "pdb_ms", "per", "gbr", "roles", "share",
                          "model", "period_ms", "exp_mean_ms", "event_rate", "burst",
                          "burst_interval_ms", "sizes", "size_probs", "reservation_size",
-                         "rri_ms", "scheduling", "stack_delay_ms", "stack_jitter_ms", "retx"])
-        for idx, (msg_type, name, pppp, pdb, scheduling, retx, size) in enumerate(FLOW_CLASSES):
-            writer.writerow(flow_row(idx, name, pppp, pdb, scheduling, retx, size))
+                         "rri_ms", "scheduling", "stack_delay_ms", "stack_jitter_ms", "retx",
+                         "keep_newest"])
+        for idx, (msg_type, name, pppp, pdb, scheduling, retx, size, keep) in enumerate(FLOW_CLASSES):
+            writer.writerow(flow_row(idx, name, pppp, pdb, scheduling, retx, size, keep))
 
     # ---------------------------------------------------------------- buildings
     _, blocks, _ = buildings(args.net)
