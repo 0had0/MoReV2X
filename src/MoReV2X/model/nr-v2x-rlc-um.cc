@@ -159,9 +159,21 @@ NistLteRlcUm::DoTransmitPdcpPdu (Ptr<Packet> p)
               NrV2XTag oldTag;
               if ((**it)->FindFirstMatchingByteTag (oldTag))
                 {
+                  // A session-tagged SDU evicted by an untagged arrival on a
+                  // session-bearing channel means a bad trace export (all
+                  // REQUEST rows must carry their session id); flag it so the
+                  // log makes the whole-queue flush visible.
+                  bool untaggedArrival = !perSession;
+                  if (untaggedArrival)
+                    {
+                      NrV2XSessionTag queued;
+                      untaggedArrival = (**it)->FindFirstMatchingByteTag (queued) && queued.Get () != 0;
+                    }
+                  const char* reason = perSession ? "replaced-session"
+                                     : (untaggedArrival ? "replaced-untagged-arrival" : "replaced");
                   dropLog << m_rnti << "," << Simulator::Now ().GetSeconds () << "," << oldTag.GetPacketId () << ","
                           << oldTag.GetGenTime () << "," << oldTag.GetPdb () << "," << (**it)->GetSize ()
-                          << "," << (perSession ? "replaced-session" : "replaced") << std::endl;
+                          << "," << reason << std::endl;
                 }
               m_txBufferSize -= (**it)->GetSize ();
               m_txBuffer.erase (*it);
@@ -531,6 +543,12 @@ NistLteRlcUm::DoNotifyTxOpportunity (uint32_t bytes, uint8_t layer, uint8_t harq
   // While the pushed-back head is being re-served on the announced retx slots,
   // its grant cycle is on air: queue management (freshness flush, PDB sweep)
   // must not evict it (TS 38.321 5.22.1.4.2, no announced slot is abandoned).
+  // Staleness note: an abandoned cycle (preemption / re-evaluation condemning
+  // the remaining slots, so the final-slot serve never comes) leaves the flag
+  // true with the stale head queued; it is then served late on the next cycle
+  // instead of being evicted. That is the conservative direction of 5.22.1.4.2
+  // (never abandon an announced slot on suspicion), it is self-healing at the
+  // next cycle's final slot and bounded to one extra cycle for one SDU.
   m_headIsInFlight = ((uint8_t) harqId == 1);
 
 }
