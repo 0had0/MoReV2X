@@ -24,6 +24,7 @@
 
 
 #include <ns3/log.h>
+#include <ns3/abort.h>
 #include <ns3/pointer.h>
 #include <ns3/packet.h>
 #include <ns3/packet-burst.h>
@@ -341,6 +342,7 @@ NistUeMemberLteUePhySapUser::StoreTxInfo (SidelinkCommResourcePool::SubframeInfo
 
 
 std::vector<NrV2XUeMac::UeSelectionInfo> NrV2XUeMac::SelectedGrants;
+std::ofstream NrV2XUeMac::s_rcsLog;
 double NrV2XUeMac::prevPrintTime_selection = 0.0;
 
 std::vector<NrV2XUeMac::UeReEvaluationInfo> NrV2XUeMac::ReEvaluationStats;
@@ -492,6 +494,21 @@ NrV2XUeMac::GetTypeId (void)
                                         BooleanValue (false),
                                         MakeBooleanAccessor (&NrV2XUeMac::m_legacyEvenUeOneShot),
                                         MakeBooleanChecker ())
+                .AddAttribute ("Rcs",
+                                        "Repeated Contention Scheduling (Rolich et al. 2026) instead of the sensing-based selection",
+                                        BooleanValue (false),
+                                        MakeBooleanAccessor (&NrV2XUeMac::m_rcs),
+                                        MakeBooleanChecker ())
+                .AddAttribute ("RcsFrame",
+                                        "RCS frame duration Tf (ms)",
+                                        DoubleValue (10.0),
+                                        MakeDoubleAccessor (&NrV2XUeMac::m_rcsFrame),
+                                        MakeDoubleChecker<double> (0.0))
+                .AddAttribute ("RcsContentionTime",
+                                        "RCS contention time at the start of each frame (ms)",
+                                        DoubleValue (1.0),
+                                        MakeDoubleAccessor (&NrV2XUeMac::m_rcsContentionTime),
+                                        MakeDoubleChecker<double> (0.0))
                 .AddAttribute ("PriorityAwareSensing",
                                         "Use the SCI priority in sensing: the RSRP threshold of step 5 depends on the pair "
                                         "(received priority, own priority) and X% of step 6 on the own priority, TS 38.214 8.1.4",
@@ -635,6 +652,13 @@ NrV2XUeMac::NrV2XUeMac ()
    m_resUniformVariable = CreateObject<UniformRandomVariable> ();
    m_evalKeepProb = CreateObject<UniformRandomVariable> (); // Default range is [0,1)
 
+   m_rcs = false;
+   m_rcsFrame = 10.0;
+   m_rcsContentionTime = 1.0;
+   m_rcsHeld = false;
+   m_rcsHeldFrame = 0;
+   m_rcsHeldDst = 0;
+   m_rcsDiscard = false;
 }
 
 
@@ -719,6 +743,11 @@ NrV2XUeMac::DoTransmitPdu (NistLteMacSapProvider::NistTransmitPduParameters para
     //find transmitting pool
     std::map <uint32_t, PoolInfo>::iterator poolIt = m_sidelinkTxPoolsMap.find (params.dstL2Id);
     NS_ASSERT (poolIt!= m_sidelinkTxPoolsMap.end());
+    if (m_rcsDiscard)
+    {
+      NS_LOG_INFO ("RCS: the packet missed its delay budget, PDU discarded");
+      return;
+    }
     NistLteRadioBearerTag tag (params.rnti, params.lcid, params.srcL2Id, params.dstL2Id);
     params.pdu->AddPacketTag (tag);
     // store pdu in HARQ buffer
@@ -1414,7 +1443,16 @@ NrV2XUeMac::V2XSelectResources (uint32_t frameNo, uint32_t subframeNo, double pd
          
    V2XSidelinkGrant V2XGrant;
 
-   NS_ASSERT_MSG(pdb < m_maxPDB, "Current implementation allows only PDB values smaller than 110 ms");
+   // The selection and sensing windows of this implementation are bounded by
+   // m_maxPDB (110 ms). A configured PDB at or above that (the 500 ms of the
+   // negotiation termination/cancellation legs) is capped for resource
+   // selection only: the packet's real PDB is only longer, so nothing that
+   // would have met it is dropped or rescheduled late because of the cap.
+   if (pdb >= m_maxPDB)
+     {
+       NS_LOG_WARN ("V2XSelectResources: capping selection PDB " << pdb << " ms down to " << (m_maxPDB - 1) << " ms");
+       pdb = m_maxPDB - 1;
+     }
 
 
 //   NS_LOG_UNCOND("PDB " << pdb << " node " << m_rnti);
@@ -2533,21 +2571,43 @@ NrV2XUeMac::DoSubframeIndication (uint32_t frameNo, uint32_t subframeNo)
          } //end if (poolIt->second.m_V2X_grant_received) 
        } //end if (itBsr == m_slBsrReceived.end () || (*itBsr).second.txQueueSize == 0) 
 
-       if (poolIt->second.m_pool->GetSchedulingType() == SidelinkCommResourcePool::UE_SELECTED)
+       if (m_rcs)
+       {
+         RcsSchedule (poolIt, itBsr, frameNo, subframeNo);
+       }
+       else if (poolIt->second.m_pool->GetSchedulingType() == SidelinkCommResourcePool::UE_SELECTED)
        {
 	 if (!(itBsr == m_slBsrReceived.end () || (*itBsr).second.txQueueSize == 0) && !(*itBsr).second.alreadyUESelected)
          {
-           // A packet larger than the whole channel can carry never fits a reservation: every slot would
-           // trigger a size reselection and the packet would stay queued for ever. Drop it.
-           if (m_NRamc->GetSlMaxTbSize (m_slGrantMcs, m_nsubCHsize, m_BW_RBs) < (*itBsr).second.txQueueSize + RLC_UM_HEADER_BYTES)
+           // Head-of-queue sizing (TS 38.321 §5.22.1.4): a grant serves the head
+           // SDU, not the whole RLC queue. For single-SDU queues the min() below
+           // collapses to txQueueSize + RLC_UM_HEADER_BYTES (the V2X tag's packet
+           // size overestimates the head by its fixed header allowance), keeping
+           // the legacy arithmetic bit-identical.
+           uint32_t oversizeBytes = (*itBsr).second.txQueueSize + RLC_UM_HEADER_BYTES;
+           if ((*itBsr).second.V2XPacketSize > 0)
+             {
+               oversizeBytes = std::min ((uint32_t) ((*itBsr).second.V2XPacketSize + RLC_UM_HEADER_BYTES), oversizeBytes);
+             }
+           // A head SDU larger than the whole channel can carry never fits a
+           // reservation: every slot would trigger a size reselection and the
+           // SDU would stay queued for ever. Drop it.
+           if (m_NRamc->GetSlMaxTbSize (m_slGrantMcs, m_nsubCHsize, m_BW_RBs) < oversizeBytes)
            {
              DiscardQueuedPacket (itBsr, "oversize");
            }
          }
 	 if (!(itBsr == m_slBsrReceived.end () || (*itBsr).second.txQueueSize == 0) && !(*itBsr).second.alreadyUESelected) //that is, if UE needs to transmit new data
-         {    
+         {
            NS_LOG_INFO (this << " SL BSR size=" << m_slBsrReceived.size ());
-           if (!poolIt->second.m_V2X_grant_received || ((*itBsr).second.V2XMessageType == 0x01 && (*itBsr).second.isNewV2X))
+           // A grant cycle whose first TB already went out (TxIndex > 1) must run
+           // to its last blind-retransmission slot: the announced slots are
+           // reserved and the remaining slots carry the same TB (TS 38.321
+           // 5.22.1.4.2). Replacing the grant mid-cycle abandons those slots.
+           bool grantCycleInFlight = poolIt->second.m_V2X_grant_received
+               && poolIt->second.m_currentV2XGrant.m_TxIndex > 1;
+           if (!grantCycleInFlight
+               && (!poolIt->second.m_V2X_grant_received || ((*itBsr).second.V2XMessageType == 0x01 && (*itBsr).second.isNewV2X)))
            {
              (*itBsr).second.isNewV2X = false;
              V2XSidelinkGrant processedV2Xgrant;
@@ -2605,7 +2665,15 @@ NrV2XUeMac::DoSubframeIndication (uint32_t frameNo, uint32_t subframeNo)
          NS_LOG_DEBUG("Reservation delay (next tx) = " << ReTxReservationDelay << " ms, PDB = " << itBsr->second.V2XPdb << " ms");
 
          uint16_t TBlen_subCH, TBLen_RBs;
-    	 poolIt->second.m_currentV2XGrant.m_tbSize = m_NRamc->GetSlSubchAndTbSizeFromMcs ((*itBsr).second.txQueueSize + RLC_UM_HEADER_BYTES, poolIt->second.m_currentV2XGrant.m_mcs, m_nsubCHsize, m_BW_RBs, &TBlen_subCH, &TBLen_RBs) / 8;
+         // Head-of-queue sizing (TS 38.321 5.22.1.4): the TB must carry the head
+         // SDU, not the aggregate RLC queue. min() keeps the legacy single-SDU
+         // request (txQueueSize + RLC_UM_HEADER_BYTES) bit-identical.
+         uint32_t grantBytes = (*itBsr).second.txQueueSize + RLC_UM_HEADER_BYTES;
+         if ((*itBsr).second.V2XPacketSize > 0)
+           {
+             grantBytes = std::min ((uint32_t) ((*itBsr).second.V2XPacketSize + RLC_UM_HEADER_BYTES), grantBytes);
+           }
+    	 poolIt->second.m_currentV2XGrant.m_tbSize = m_NRamc->GetSlSubchAndTbSizeFromMcs (grantBytes, poolIt->second.m_currentV2XGrant.m_mcs, m_nsubCHsize, m_BW_RBs, &TBlen_subCH, &TBLen_RBs) / 8;
          TB_RBs  = TBLen_RBs;
          NS_LOG_DEBUG("Allocated " << poolIt->second.m_currentV2XGrant.m_tbSize << " B, with " <<  (*itBsr).second.txQueueSize << " B in the queue. PSSCH length = " << TBLen_RBs << " RBs, reservation is " << poolIt->second.m_currentV2XGrant.m_grantTransmissions[1].m_rbLenPssch << " RBs");
 
@@ -2613,7 +2681,7 @@ NrV2XUeMac::DoSubframeIndication (uint32_t frameNo, uint32_t subframeNo)
 //        NS_LOG_DEBUG("PDB = " << itBsr->second.V2XPdb);
 //        std::cin.get();
 
-         if (( (ReservationDelay > itBsr->second.V2XPdb) || (ReTxReservationDelay > itBsr->second.V2XPdb) ) && poolIt->second.m_currentV2XGrant.m_TxIndex == 1)
+         if (!m_rcs && ( (ReservationDelay > itBsr->second.V2XPdb) || (ReTxReservationDelay > itBsr->second.V2XPdb) ) && poolIt->second.m_currentV2XGrant.m_TxIndex == 1)
          {
            // With adaptive reservation the first packet after an RRI change can miss the old slot
            NS_ASSERT_MSG(aperiodicTraffic || m_adaptiveReservation, "Periodic traffic should not generate latency reselections");
@@ -2653,7 +2721,7 @@ NrV2XUeMac::DoSubframeIndication (uint32_t frameNo, uint32_t subframeNo)
            poolIt->second.m_V2X_grant_fresh = true;
            poolIt->second.m_currentV2XGrant = newV2Xgrant;
          }
-         else if (poolIt->second.m_currentV2XGrant.m_grantTransmissions[1].m_rbLenPssch < TBLen_RBs && poolIt->second.m_currentV2XGrant.m_TxIndex == 1)
+         else if (!m_rcs && poolIt->second.m_currentV2XGrant.m_grantTransmissions[1].m_rbLenPssch < TBLen_RBs && poolIt->second.m_currentV2XGrant.m_TxIndex == 1)
          {
          //  NS_ASSERT_MSG(aperiodicTraffic, "Periodic traffic should not generate size reselections");
            NS_LOG_DEBUG("Now: Size Reselection");
@@ -2715,7 +2783,7 @@ NrV2XUeMac::DoSubframeIndication (uint32_t frameNo, uint32_t subframeNo)
       //   std::cin.get();
 //         if (m_reEvaluation && SubtractFrames(poolIt->second.m_currentV2XGrant.m_grantTransmissions[poolIt->second.m_currentV2XGrant.m_TxIndex].m_nextReservedFrame, frameNo, 
 //             poolIt->second.m_currentV2XGrant.m_grantTransmissions[poolIt->second.m_currentV2XGrant.m_TxIndex].m_nextReservedSubframe, subframeNo) >= GetTproc1 (m_numerologyIndex))
-         if (true && SubtractFrames(poolIt->second.m_currentV2XGrant.m_grantTransmissions[poolIt->second.m_currentV2XGrant.m_TxIndex].m_nextReservedFrame, frameNo, 
+         if (!m_rcs && SubtractFrames(poolIt->second.m_currentV2XGrant.m_grantTransmissions[poolIt->second.m_currentV2XGrant.m_TxIndex].m_nextReservedFrame, frameNo, 
              poolIt->second.m_currentV2XGrant.m_grantTransmissions[poolIt->second.m_currentV2XGrant.m_TxIndex].m_nextReservedSubframe, subframeNo) >= GetTproc1 (m_numerologyIndex))
          {
            if (poolIt->second.m_currentV2XGrant.m_grantTransmissions[poolIt->second.m_currentV2XGrant.m_TxIndex].m_ReEvaluationFrame == frameNo && poolIt->second.m_currentV2XGrant.m_grantTransmissions[poolIt->second.m_currentV2XGrant.m_TxIndex].m_ReEvaluationSubframe == subframeNo)
@@ -2793,7 +2861,14 @@ NrV2XUeMac::DoSubframeIndication (uint32_t frameNo, uint32_t subframeNo)
 	   (*itBsr).second.alreadyUESelected = true; //FIXME please change the name of this member
            //Compute the TB size
            uint16_t TBlen_subCH, TBLen_RBs;
-    	   poolIt->second.m_currentV2XGrant.m_tbSize = m_NRamc->GetSlSubchAndTbSizeFromMcs ((*itBsr).second.txQueueSize + RLC_UM_HEADER_BYTES, poolIt->second.m_currentV2XGrant.m_mcs, m_nsubCHsize, m_BW_RBs, &TBlen_subCH, &TBLen_RBs) / 8;
+           // Head-of-queue sizing (TS 38.321 5.22.1.4): serve the head SDU, not
+           // the aggregate queue; bit-identical for single-SDU queues (min()).
+           uint32_t grantBytes = (*itBsr).second.txQueueSize + RLC_UM_HEADER_BYTES;
+           if ((*itBsr).second.V2XPacketSize > 0)
+             {
+               grantBytes = std::min ((uint32_t) ((*itBsr).second.V2XPacketSize + RLC_UM_HEADER_BYTES), grantBytes);
+             }
+    	   poolIt->second.m_currentV2XGrant.m_tbSize = m_NRamc->GetSlSubchAndTbSizeFromMcs (grantBytes, poolIt->second.m_currentV2XGrant.m_mcs, m_nsubCHsize, m_BW_RBs, &TBlen_subCH, &TBLen_RBs) / 8;
  	//   poolIt->second.m_currentV2XGrant.m_tbSize = m_amc->GetUlTbSizeFromMcs ((int) poolIt->second.m_currentV2XGrant.m_mcs, (int) poolIt->second.m_currentV2XGrant.m_rbLenPssch) / 8;
            NS_LOG_DEBUG("Allocated " << poolIt->second.m_currentV2XGrant.m_tbSize << " B, with " <<  (*itBsr).second.txQueueSize << " B in the queue. PSSCH length = " << TBLen_RBs << " RBs, reservation is " << poolIt->second.m_currentV2XGrant.m_grantTransmissions[1].m_rbLenPssch << " RBs");
             
@@ -2911,7 +2986,7 @@ NrV2XUeMac::DoSubframeIndication (uint32_t frameNo, uint32_t subframeNo)
            NS_LOG_INFO("poolIt->second.m_currentV2XGrant.m_Cresel: " << poolIt->second.m_currentV2XGrant.m_Cresel);
            if ((poolIt->second.m_currentV2XGrant.m_Cresel == 0) && (poolIt->second.m_currentV2XGrant.m_TxIndex == poolIt->second.m_currentV2XGrant.m_grantTransmissions.size() )) //TODO FIXME 
            {  
-             if (m_evalKeepProb->GetValue() > (1-m_keepProbability))
+             if (!m_rcs && m_evalKeepProb->GetValue() > (1-m_keepProbability))
              {
                NS_LOG_UNCOND("Keep the same resources");
                poolIt->second.m_currentV2XGrant.m_Cresel = GetCresel(poolIt->second.m_currentV2XGrant.m_RRI);
@@ -3132,7 +3207,7 @@ NrV2XUeMac::DoSubframeIndication (uint32_t frameNo, uint32_t subframeNo)
                    poolIt->second.m_currentV2XGrant = m_tmpV2XGrant;
                    if (poolIt->second.m_currentV2XGrant.m_Cresel == 0 )
                    { 
-                     if (m_evalKeepProb->GetValue() > (1-m_keepProbability))
+                     if (!m_rcs && m_evalKeepProb->GetValue() > (1-m_keepProbability))
                      {
                        NS_LOG_UNCOND("Keep the same resources");
                        std::cin.get();
@@ -3205,24 +3280,28 @@ NrV2XUeMac::DoSubframeIndication (uint32_t frameNo, uint32_t subframeNo)
 		       NS_LOG_LOGIC("already UE SELECTED");
 	               (*itBsr).second.alreadyUESelected = false;
                      }
-		     if ((*itBsr).second.txQueueSize >= bytesForThisLc - rlcOverhead)
+		     // TS 38.321 5.22.1.4: one grant cycle serves the head SDU of the
+		     // queue. Blind retransmission slots (harqId = 1) re-serve the same SDU
+		     // (the RLC pushed it back), so the queue bookkeeping is untouched. On
+		     // the last slot (harqId = 0) the head SDU is consumed for good: account
+		     // exactly the bytes it occupied. For single-SDU queues servedBytes equals
+		     // txQueueSize and the queue clears exactly as before; with queued SDUs
+		     // the remainder stays reported until the RLC re-reports it.
+		     if (poolIt->second.m_currentV2XGrant.m_TxIndex < poolIt->second.m_currentV2XGrant.m_grantTransmissions.size())
 		     {
-                       NS_FATAL_ERROR("NrV2XUeMac: (*itBsr).second.txQueueSize >= bytesForThisLc - rlcOverhead should never happen");
-		       (*itBsr).second.txQueueSize -= bytesForThisLc - rlcOverhead;
+		       poolIt->second.m_currentV2XGrant.m_TxIndex += 1;
+		       NS_LOG_INFO("Not clearing the txQueue, there is a blind re-transmission " << (*itBsr).second.txQueueSize);
 		     }
 		     else
 		     {
-                       if (poolIt->second.m_currentV2XGrant.m_TxIndex < poolIt->second.m_currentV2XGrant.m_grantTransmissions.size())
-                       {
-                         poolIt->second.m_currentV2XGrant.m_TxIndex += 1;
-                         NS_LOG_INFO("Not clearing the txQueue, there is a blind re-transmission " << (*itBsr).second.txQueueSize);
-                       }
-                       else
-                       {
-                         poolIt->second.m_currentV2XGrant.m_TxIndex = 1;
-                         (*itBsr).second.txQueueSize = 0; 
-                         NS_LOG_INFO("Clearing the txQueue " << (*itBsr).second.txQueueSize);
-                       }
+		       uint32_t servedBytes = std::min (bytesForThisLc - rlcOverhead, (*itBsr).second.txQueueSize);
+		       if ((*itBsr).second.V2XPacketSize > 0)
+		         {
+		           servedBytes = std::min ((uint32_t) ((*itBsr).second.V2XPacketSize + rlcOverhead), (*itBsr).second.txQueueSize);
+		         }
+		       poolIt->second.m_currentV2XGrant.m_TxIndex = 1;
+		       (*itBsr).second.txQueueSize = ((*itBsr).second.txQueueSize > servedBytes) ? ((*itBsr).second.txQueueSize - servedBytes) : 0;
+		       NS_LOG_INFO("Last tx of the reservation: served " << servedBytes << " B, remaining queue " << (*itBsr).second.txQueueSize);
 		     }
 		   }
 		 } //end if ((bytesForThisLc > 7..
@@ -3435,6 +3514,9 @@ NrV2XUeMac::CheckPreemption (SidelinkCommResourcePool::SubframeInfo currentSF, s
   SidelinkCommResourcePool::SubframeInfo genTimeSF = SimulatorTimeToSubframe (Seconds (pktParams.V2XGenTime), m_slotDuration);
   double elapsed = SubtractFrames (currentSF.frameNo+1, genTimeSF.frameNo, currentSF.subframeNo+1, genTimeSF.subframeNo) * m_slotDuration;
   double newPDB = pktParams.V2XPdb - elapsed;
+  // Same cap as V2XSelectResources: the sensing windows of this
+  // implementation are bounded by m_maxPDB (110 ms).
+  newPDB = std::min (newPDB, (double) (m_maxPDB - 1));
   if (newPDB < 2 * m_slotDuration)
     {
       return;
@@ -3670,17 +3752,25 @@ NrV2XUeMac::SiblingReservedSlots (uint32_t dstL2Id)
   return slots;
 }
 
+static void
+WriteMacDropLog (const std::string &outputPath, uint16_t rnti,
+                 const NistLteMacSapProvider::NistReportBufferNistStatusParameters &bsr,
+                 const std::string &reason)
+{
+  std::ofstream dropLog;
+  dropLog.open (outputPath + "MacDropLog.txt", std::ios_base::app);
+  dropLog << rnti << "," << Simulator::Now ().GetSeconds () << "," << bsr.V2XPacketID << "," << bsr.V2XGenTime
+          << "," << bsr.V2XPdb << "," << bsr.txQueueSize << "," << reason << "\n";
+  dropLog.close ();
+}
+
 void
 NrV2XUeMac::DiscardQueuedPacket (std::map <SidelinkLcIdentifier, NistLteMacSapProvider::NistReportBufferNistStatusParameters>::iterator itBsr, const std::string &reason)
 {
   NS_LOG_FUNCTION (this << reason);
   std::map <SidelinkLcIdentifier, NistLcInfo>::iterator lcIt = m_slLcInfoMap.find (itBsr->first);
   NS_ASSERT (lcIt != m_slLcInfoMap.end ());
-  std::ofstream dropLog;
-  dropLog.open (m_outputPath + "MacDropLog.txt", std::ios_base::app);
-  dropLog << m_rnti << "," << Simulator::Now ().GetSeconds () << "," << itBsr->second.V2XPacketID << "," << itBsr->second.V2XGenTime
-          << "," << itBsr->second.V2XPdb << "," << itBsr->second.txQueueSize << "," << reason << "\n";
-  dropLog.close ();
+  WriteMacDropLog (m_outputPath, m_rnti, itBsr->second, reason);
   uint32_t bytes = itBsr->second.txQueueSize + 10; // room for the RLC header
   // The RLC hands the PDU to DoTransmitPdu, which throws it away while m_discardPdu is set
   m_discardPdu = true;
@@ -3917,6 +4007,9 @@ NrV2XUeMac::ReEvaluateResources (SidelinkCommResourcePool::SubframeInfo currentS
    double ElapsedTime;
    ElapsedTime = SubtractFrames(currentSF.frameNo+1, genTimeSF.frameNo, currentSF.subframeNo+1, genTimeSF.subframeNo)*m_slotDuration; //Expressed in ms
    double newPDB = pktParams.V2XPdb - ElapsedTime;
+   // Same cap as V2XSelectResources: the sensing windows of this
+   // implementation are bounded by m_maxPDB (110 ms).
+   newPDB = std::min (newPDB, (double) (m_maxPDB - 1));
    NS_LOG_DEBUG("Elapsed time = " << ElapsedTime << " ms. PDB = " << pktParams.V2XPdb << " ms. New PDB = " << newPDB << " ms");
 
 //  uint16_t totalLength = (uint32_t)( currentV2Xgrant.m_rbLenPscch + currentV2Xgrant.m_rbLenPssch); //Mode 4
@@ -4573,5 +4666,336 @@ NrV2XUeMac::GetDiscTxPool ()
 }
 
 
+
+// ---------------------------------------------------------------------------------------
+// Repeated Contention Scheduling (RCS), A. Rolich et al., MAIN 2026, arXiv:2607.06103
+//
+// Frames of RcsFrame ms; the first RcsContentionTime ms hold the contention and carry no
+// data, the other slots carry K = (slots - contention slots) x sub-channels per slot SCs,
+// numbered slot by slot. A new packet joins the contention of the first frame that starts
+// at or after its arrival. After that contention time the UE reads its result: a winner
+// of SC j sends the packet once on SC j of that frame; a loser joins the next frame if the
+// first data slot of the next frame is still within the PDB, otherwise the packet is
+// dropped. No sensing, no reservation, no re-evaluation.
+
+void
+NrV2XUeMac::RcsRegisterFlow (Ptr<NrV2XRcsContention> contention, std::map <uint32_t, PoolInfo>::iterator poolIt,
+                             uint64_t frameIndex)
+{
+  PoolInfo::RcsFlowState &state = poolIt->second.m_rcsState;
+  contention->Register (frameIndex, m_rnti, m_rcsMobility, state.priority, state.neededScs);
+  state.frameIndex = frameIndex;
+  state.contentions++;
+  state.contended = true;
+  state.waiting = false;
+  state.contendedScs = state.neededScs;
+  m_rcsHeld = true;
+  m_rcsHeldFrame = frameIndex;
+  m_rcsHeldDst = poolIt->first;
+}
+
+void
+NrV2XUeMac::RcsSchedule (std::map <uint32_t, PoolInfo>::iterator poolIt,
+                         std::map <SidelinkLcIdentifier, NistLteMacSapProvider::NistReportBufferNistStatusParameters>::iterator itBsr,
+                         uint32_t frameNo, uint32_t subframeNo)
+{
+  PoolInfo::RcsFlowState &state = poolIt->second.m_rcsState;
+  uint32_t frameSlots = (uint32_t) std::lround (m_rcsFrame / m_slotDuration);
+  uint32_t contentionSlots = (uint32_t) std::lround (m_rcsContentionTime / m_slotDuration);
+  uint32_t scPerSlot = m_BW_RBs / m_nsubCHsize;
+  uint64_t now = (uint64_t) std::llround (Simulator::Now ().GetSeconds () * 1000.0 / m_slotDuration);
+
+  if (itBsr == m_slBsrReceived.end () || itBsr->second.txQueueSize == 0)
+    {
+      if (state.contended && m_rcsHeld && m_rcsHeldDst == poolIt->first && now < m_rcsHeldFrame * frameSlots)
+        {
+          NrV2XRcsContention::Get ()->Unregister (m_rcsHeldFrame, m_rnti);
+          m_rcsHeld = false;
+          state = PoolInfo::RcsFlowState ();
+        }
+      return;
+    }
+  if (itBsr->second.alreadyUESelected || poolIt->second.m_V2X_grant_received)
+    {
+      return;  // a won SC is already scheduled on this flow
+    }
+
+  Ptr<NrV2XRcsContention> contention = NrV2XRcsContention::Get ();
+  if (m_rcsMobility == 0)
+    {
+      NodeContainer nodes = NodeContainer::GetGlobal ();
+      for (NodeContainer::Iterator n = nodes.Begin (); n != nodes.End (); ++n)
+        {
+          if ((*n)->GetId () == m_rnti)
+            {
+              m_rcsMobility = (*n)->GetObject<MobilityModel> ();
+              break;
+            }
+        }
+      NS_ABORT_MSG_IF (m_rcsMobility == 0, "RCS: no mobility model for node " << m_rnti);
+    }
+
+  NS_ABORT_MSG_IF (frameSlots <= contentionSlots || scPerSlot == 0
+                   || (frameSlots - contentionSlots) * scPerSlot != contention->GetScPerFrame (),
+                   "RCS: " << frameSlots - contentionSlots << " data slots x " << scPerSlot
+                   << " sub-channels differ from ScPerFrame " << contention->GetScPerFrame ());
+  if (contention->GetScPerSlot () == 0)
+    {
+      contention->SetScPerSlot (scPerSlot);
+    }
+  NS_ABORT_MSG_IF (contention->GetScPerSlot () != scPerSlot,
+                   "RCS: ScPerSlot " << contention->GetScPerSlot () << " differs from MAC scPerSlot " << scPerSlot);
+
+  int64_t packetId = itBsr->second.V2XPacketID;
+  double genMs = itBsr->second.V2XGenTime * 1000.0;
+  double pdb = itBsr->second.V2XPdb;
+
+  // 1. If RLC replaced a queued SDU before this frame's contention started, release the old
+  // registration so the replacement packet checks oversize, neededScs, and PDB cleanly.
+  if (state.contended && packetId != state.packetId && now < state.frameIndex * frameSlots)
+    {
+      contention->Unregister (state.frameIndex, m_rnti);
+      state.contended = false;
+      state.contentions = 0;
+      m_rcsHeld = false;
+    }
+
+  // If contention is still running or already ended, collect its result at dataStart
+  bool haveResult = false;
+  int32_t wonSc = -1;
+  uint64_t resolvedFrame = state.frameIndex;
+  uint16_t contendedScs = state.contendedScs;
+  uint32_t resolvedContentions = state.contentions;
+  if (state.contended)
+    {
+      uint64_t dataStart = state.frameIndex * frameSlots + contentionSlots;
+      if (now < dataStart)
+        {
+          return;  // contention is not over yet
+        }
+      wonSc = contention->GetResult (state.frameIndex, m_rnti);
+      haveResult = true;
+      state.contended = false;
+      m_rcsHeld = false;
+    }
+
+  // 2. Initialize or update tracking when RLC presents a new SDU
+  if (packetId != state.packetId)
+    {
+      uint32_t pduBytes = itBsr->second.txQueueSize + RLC_UM_HEADER_BYTES;
+      if (m_NRamc->GetSlMaxTbSize (m_slGrantMcs, m_nsubCHsize, m_BW_RBs) < pduBytes)
+        {
+          DiscardQueuedPacket (itBsr, "oversize");
+          state = PoolInfo::RcsFlowState ();
+          return;
+        }
+      uint16_t TBlen_subCH = 0, TBlen_RBs = 0;
+      m_NRamc->GetSlSubchAndTbSizeFromMcs (pduBytes, m_slGrantMcs, m_nsubCHsize, m_BW_RBs, &TBlen_subCH, &TBlen_RBs);
+      uint16_t neededScs = TBlen_subCH / m_nsubCHsize;
+      NS_ABORT_MSG_IF (neededScs == 0 || neededScs > scPerSlot,
+                       "RCS: packet (" << itBsr->second.txQueueSize << " B + " << RLC_UM_HEADER_BYTES
+                       << " B RLC) needs " << neededScs << " SCs per slot (> " << scPerSlot << ")");
+      NS_ABORT_MSG_IF (neededScs > contention->GetScPerGroup (),
+                       "RCS: packet (" << itBsr->second.txQueueSize << " B + " << RLC_UM_HEADER_BYTES
+                       << " B RLC) needs " << neededScs << " sub-channels per slot, but J = "
+                       << contention->GetGroups () << " leaves only w = " << contention->GetScPerGroup ()
+                       << " SCs per group");
+
+      state.packetId = packetId;
+      state.genMs = genMs;
+      state.pdb = pdb;
+      state.neededScs = neededScs;
+      state.priority = itBsr->second.V2XPPPP;
+      if (!haveResult)
+        {
+          state.contentions = 0;
+          state.waiting = true;
+          state.frameIndex = (now + frameSlots - 1) / frameSlots;
+        }
+    }
+
+  // 3. Process any resolved contention result
+  if (haveResult)
+    {
+      uint64_t dataStart = resolvedFrame * frameSlots + contentionSlots;
+      if (wonSc >= 0)
+        {
+          if (state.neededScs > contendedScs)
+            {
+              // A larger packet replaced the previous SDU mid-contention: re-contend for neededScs next frame
+              uint64_t next = resolvedFrame + 1;
+              double nextDelay = (next * frameSlots + contentionSlots) * m_slotDuration - state.genMs;
+              if (nextDelay > state.pdb)
+                {
+                  RcsLog (state.packetId, state.genMs, resolvedFrame, resolvedContentions,
+                          2, -1, nextDelay, -1, state.priority, state.neededScs);
+                  RcsDrop (poolIt, itBsr, 2, "rcs-pdb-expired");
+                  return;
+                }
+              RcsLog (state.packetId, state.genMs, resolvedFrame, resolvedContentions,
+                      1, -1, nextDelay, -1, state.priority, state.neededScs);
+              state.waiting = true;
+              state.frameIndex = next;
+            }
+          else
+            {
+              int32_t group = wonSc / (int32_t) contention->GetScPerGroup ();
+              uint64_t txSlot = dataStart + wonSc / scPerSlot;
+              uint16_t subchannel = wonSc % scPerSlot;
+              NS_ASSERT_MSG (subchannel + state.neededScs <= scPerSlot, "RCS: multi-SC grant crossed slot boundary");
+              double delay = txSlot * m_slotDuration - state.genMs;
+              if (delay > state.pdb)
+                {
+                  RcsLog (state.packetId, state.genMs, resolvedFrame, resolvedContentions,
+                          3, wonSc, delay, group, state.priority, state.neededScs);
+                  RcsDrop (poolIt, itBsr, 3, "rcs-late-win");
+                  return;
+                }
+
+              // Slot of the SC in the MAC's frame / subframe numbering (1-based, 1024 frames of 10 slots)
+              uint32_t slotIndex = ((frameNo - 1) * 10 + (subframeNo - 1) + (uint32_t) (txSlot - now)) % 10240;
+              V2XSchedulingInfo tx;
+              tx.m_rbStartPssch = subchannel * m_nsubCHsize;
+              tx.m_rbLenPssch = state.neededScs * m_nsubCHsize;
+              tx.m_rbStartPscch = subchannel * m_nsubCHsize;
+              tx.m_rbLenPscch = m_nsubCHsize;
+              tx.m_nextReservedFrame = slotIndex / 10 + 1;
+              tx.m_nextReservedSubframe = slotIndex % 10 + 1;
+              tx.m_ReEvaluationFrame = 0;     // guard !m_rcs prevents re-evaluation even with --AllSlots
+              tx.m_ReEvaluationSubframe = 0;
+              tx.m_EnableReEvaluation = true; // not announced before; matches MAC fresh-grant assertion
+              tx.m_SelectionTrigger = COUNTER;
+              tx.m_announced = false;
+
+              V2XSidelinkGrant grant;
+              grant.m_mcs = m_slGrantMcs;
+              grant.m_tbSize = 0;             // computed when the packet is sent
+              grant.m_TxNumber = 1;
+              grant.m_TxIndex = 1;
+              grant.m_RRI = itBsr->second.V2XPrsvp;
+              grant.m_Cresel = 0;             // one shot: the grant expires after this transmission
+              grant.m_grantTransmissions.insert (std::pair<uint16_t, V2XSchedulingInfo> (1, tx));
+              poolIt->second.m_currentV2XGrant = grant;
+              poolIt->second.m_V2X_grant_received = true;
+              poolIt->second.m_V2X_grant_fresh = true;
+              state.waiting = false;
+              RcsLog (state.packetId, state.genMs, resolvedFrame, resolvedContentions,
+                      0, wonSc, delay, group, state.priority, state.neededScs);
+              return;
+            }
+        }
+      else
+        {
+          uint64_t next = resolvedFrame + 1;
+          double nextDelay = (next * frameSlots + contentionSlots) * m_slotDuration - state.genMs;
+          if (nextDelay > state.pdb)
+            {
+              RcsLog (state.packetId, state.genMs, resolvedFrame, resolvedContentions,
+                      2, -1, nextDelay, -1, state.priority, state.neededScs);
+              RcsDrop (poolIt, itBsr, 2, "rcs-pdb-expired");
+              return;
+            }
+          RcsLog (state.packetId, state.genMs, resolvedFrame, resolvedContentions,
+                  1, -1, nextDelay, -1, state.priority, state.neededScs);
+          state.waiting = true;
+          state.frameIndex = next;
+        }
+    }
+
+  if (!state.waiting)
+    {
+      return;
+    }
+
+  // 4. Register a waiting packet for its next contention frame, yielding only to higher-priority flows
+  uint64_t targetFrame = std::max (state.frameIndex, (now + frameSlots - 1) / frameSlots);
+  if (m_rcsHeld && m_rcsHeldDst != poolIt->first)
+    {
+      std::map <uint32_t, PoolInfo>::iterator heldIt = m_sidelinkTxPoolsMap.find (m_rcsHeldDst);
+      NS_ASSERT (heldIt != m_sidelinkTxPoolsMap.end ());
+      if (now < m_rcsHeldFrame * frameSlots && PendingPriority (poolIt->first) < PendingPriority (m_rcsHeldDst))
+        {
+          PoolInfo::RcsFlowState &held = heldIt->second.m_rcsState;
+          contention->Unregister (m_rcsHeldFrame, m_rnti);
+          double heldDelay = (m_rcsHeldFrame * frameSlots + contentionSlots) * m_slotDuration - held.genMs;
+          RcsLog (held.packetId, held.genMs, m_rcsHeldFrame, held.contentions,
+                  4, -1, heldDelay, -1, held.priority, held.neededScs);
+          held.contended = false;
+          held.waiting = true;
+          held.frameIndex = m_rcsHeldFrame + 1;
+          m_rcsHeld = false;
+        }
+      else
+        {
+          uint64_t earliestPossible = std::max (targetFrame, m_rcsHeldFrame + 1);
+          double waitDelay = (earliestPossible * frameSlots + contentionSlots) * m_slotDuration - state.genMs;
+          if (waitDelay > state.pdb)
+            {
+              RcsLog (state.packetId, state.genMs, earliestPossible, state.contentions,
+                      5, -1, waitDelay, -1, state.priority, state.neededScs);
+              RcsDrop (poolIt, itBsr, 5, "rcs-preempted-pdb");
+            }
+          return;
+        }
+    }
+
+  double firstDelay = (targetFrame * frameSlots + contentionSlots) * m_slotDuration - state.genMs;
+  if (firstDelay > state.pdb)
+    {
+      RcsLog (state.packetId, state.genMs, targetFrame, state.contentions,
+              2, -1, firstDelay, -1, state.priority, state.neededScs);
+      RcsDrop (poolIt, itBsr, 2, "rcs-pdb-expired");
+      return;
+    }
+
+  RcsRegisterFlow (contention, poolIt, targetFrame);
+}
+
+void
+NrV2XUeMac::RcsDrop (std::map <uint32_t, PoolInfo>::iterator poolIt,
+                     std::map <SidelinkLcIdentifier, NistLteMacSapProvider::NistReportBufferNistStatusParameters>::iterator itBsr,
+                     uint8_t reason, const std::string &dropReason)
+{
+  // Log unified MAC drop and ask RLC for the PDU so DoTransmitPdu discards it
+  std::map <SidelinkLcIdentifier, NistLcInfo>::iterator it = m_slLcInfoMap.find (itBsr->first);
+  NS_ASSERT_MSG (it != m_slLcInfoMap.end (), "RCS: no logical channel for the dropped packet");
+  uint64_t droppedId = poolIt->second.m_rcsState.packetId;
+  WriteMacDropLog (m_outputPath, m_rnti, itBsr->second, dropReason);
+  m_rcsDiscard = true;
+  (*it).second.macSapUser->NotifyTxOpportunity (itBsr->second.txQueueSize + 10, 0, 0);
+  m_rcsDiscard = false;
+  itBsr->second.txQueueSize = 0;
+  itBsr->second.alreadyUESelected = false;
+  poolIt->second.m_rcsState = PoolInfo::RcsFlowState ();
+  NS_LOG_INFO ("RCS: UE " << m_rnti << " dropped packet " << droppedId << " (reason " << (int) reason << ")");
+}
+
+void
+NrV2XUeMac::RcsLog (uint64_t packetId, double genTime, uint64_t frame, uint32_t contentions,
+                    uint8_t outcome, int32_t sc, double delay, int32_t group, uint8_t priority, uint16_t neededScs)
+{
+  if (!s_rcsLog.is_open ())
+    {
+      s_rcsLog.open ((m_outputPath + "RcsLog.txt").c_str (), std::ios_base::app);
+      Simulator::ScheduleDestroy (&NrV2XUeMac::RcsCloseLog);
+    }
+  // time, node, packet, generation time (ms), frame, contention, outcome, SC, delay (ms),
+  // group, SL priority, sub-channels needed
+  // outcome 0: won SC, sent at genTime + delay; 1: lost, contends again; 2: lost/expired before
+  // contention fits PDB (dropped); 3: won an SC after PDB (dropped); 4: yielded frame contention
+  // to higher-priority flow; 5: dropped while waiting for another flow holding contention
+  s_rcsLog << Simulator::Now ().GetSeconds () << "," << m_rnti << "," << packetId << "," << genTime << ","
+           << frame << "," << contentions << "," << (int) outcome << "," << sc << "," << delay << ","
+           << group << "," << (int) priority << "," << neededScs << "\n";
+}
+
+void
+NrV2XUeMac::RcsCloseLog (void)
+{
+  if (s_rcsLog.is_open ())
+    {
+      s_rcsLog.close ();
+    }
+}
 
 } // namespace ns3

@@ -178,6 +178,8 @@ bool UrbanScenario;
 std::string FilePath;
 
 bool enableUDPfiles;
+bool enableRxFile = true;
+uint32_t UniformPeriod = 0; // ms, 0: the upstream split (20 % of the UEs every 20 ms, the others every 100 ms)
 
 bool externalMobility = false; // Vehicle positions come from SUMO or a replayed trace
 
@@ -190,6 +192,29 @@ std::vector<std::string> SplitString (const std::string &text, char separator)
     if (!token.empty ())
       tokens.push_back (token);
   return tokens;
+}
+
+void ValidateRcsSchedulerMap (const std::string &schedulerMap)
+{
+  std::vector<std::string> rules = SplitString (schedulerMap, ';');
+  for (std::vector<std::string>::const_iterator rule = rules.begin (); rule != rules.end (); ++rule)
+  {
+    std::vector<std::string> parts = SplitString (*rule, ':');
+    NS_ABORT_MSG_IF (parts.size () != 2, "Expected <first>-<last>:<options> in --SchedulerMap, got " << *rule);
+    std::vector<std::string> options = SplitString (parts[1], '+');
+    for (std::vector<std::string>::const_iterator option = options.begin (); option != options.end (); ++option)
+    {
+      if (option->compare (0, 5, "prio=") == 0 || option->compare (0, 4, "mcs=") == 0)
+        continue;
+      if (option->compare (0, 3, "tx=") == 0)
+      {
+        const unsigned long count = std::stoul (option->substr (3));
+        NS_ABORT_MSG_IF (count != 1, "RCS sends one transmission per TB, got --SchedulerMap option '" << *option << "'");
+        continue;
+      }
+      NS_ABORT_MSG ("--SchedulerMap option '" << *option << "' is for Mode 2 sensing/SPS and cannot be combined with --Rcs");
+    }
+  }
 }
 
 // One UE: the scheduler it runs. Unset fields keep the value from Config::SetDefault.
@@ -728,7 +753,7 @@ void PacketSink::HandleRead (Ptr<Socket> socket)
     currentSequenceNumber+=0;
     Point p = {(int)rxPosX, (int)rxPosY}; 
     insideRX = PositionChecker.isInsidePoly("RX", p);
-    if (insideRX && enableUDPfiles)
+    if (insideRX && enableUDPfiles && enableRxFile)
     {
       filetest.open(FilePath + "RxFile.txt",std::ios_base::app);
       filetest << rxPacketID << "," << tGenSec << "," << Simulator::Now().GetSeconds() << "," << Simulator::Now().GetSeconds() - tGenSec <<"," << nodeId << "," << packet->GetSize () << "," << TxRxDistance << "," << numHops << "," << (int) messageType << "," << (int)rxV2xTag.GetTrafficType () << "," << (int) alreadyReceived << "\r\n" ;
@@ -873,6 +898,22 @@ ns3::RunV2xScenario (int argc, char *argv[], V2xScenario &scenario)
   uint16_t channelBW_RBs;
   uint32_t subchannelSize = 10; //Default
 
+  // Repeated Contention Scheduling (Rolich et al., MAIN 2026) and the paper's ideal channel
+  bool Rcs = false;
+  uint32_t RcsGroups = 1;          // J
+  uint32_t RcsRounds = 3;          // r
+  uint32_t RcsSubcarriers = 0;     // M, 0: one sub-carrier out of three of the data sub-channels
+  double RcsFrame = 10.0;          // Tf (ms)
+  double RcsContention = 1.0;      // contention time (ms)
+  std::string RcsTone = "all";     // all, range or power
+  double RcsToneRange = 300.0;     // m
+  double RcsToneThreshold = -110.0; // dBm
+  double RcsTonePower = 23.0;      // dBm
+  bool RcsPriorityAware = false;   // bias contention towards lower subcarriers for higher SL priorities
+  double RcsPrioritySigma = 0.18;  // normalized spread around target subcarrier rank
+  double RxTimeResolution = 1e-5;  // ReceivedLog.txt timestamp quantization (s)
+  bool RxLog = true;               // write ReceivedLog.txt
+
   bool IBE = true;
 
   std::string outputPath;
@@ -997,6 +1038,22 @@ ns3::RunV2xScenario (int argc, char *argv[], V2xScenario &scenario)
   std::string extraFlowOption = "";
   cmd.AddValue ("ExtraFlow", "Second class on every UE: <period ms>:<PDB ms>:<payload B>:<priority>:<sps|dynamic>", extraFlowOption);
   cmd.AddValue ("LegacyEvenUeOneShot", "Force Cresel=1 on even UEs, as upstream MoReV2X v4.1 did", LegacyEvenUeOneShot);
+  cmd.AddValue ("Rcs", "Repeated Contention Scheduling instead of the sensing-based selection", Rcs);
+  cmd.AddValue ("RcsGroups", "RCS: contention groups J (must divide the SCs per frame)", RcsGroups);
+  cmd.AddValue ("RcsRounds", "RCS: contention rounds r", RcsRounds);
+  cmd.AddValue ("RcsSubcarriers", "RCS: contention sub-carriers M, 0 = one out of three of the data sub-channels", RcsSubcarriers);
+  cmd.AddValue ("RcsFrame", "RCS: frame duration Tf (ms)", RcsFrame);
+  cmd.AddValue ("RcsContention", "RCS: contention time at the start of each frame (ms)", RcsContention);
+  cmd.AddValue ("RcsTone", "RCS: who hears a tone, all | range | power", RcsTone);
+  cmd.AddValue ("RcsToneRange", "RCS: tone range (m), RcsTone=range", RcsToneRange);
+  cmd.AddValue ("RcsToneThreshold", "RCS: tone detection threshold (dBm), RcsTone=power", RcsToneThreshold);
+  cmd.AddValue ("RcsTonePower", "RCS: tone transmit power (dBm), RcsTone=power", RcsTonePower);
+  cmd.AddValue ("RcsPriorityAware", "RCS: bias contention towards lower subcarriers for higher SL priorities", RcsPriorityAware);
+  cmd.AddValue ("RcsPrioritySigma", "RCS: normalized spread for priority-aware subcarrier picks", RcsPrioritySigma);
+  cmd.AddValue ("UniformPeriod", "Periodic traffic: every UE sends every UniformPeriod ms (0: 20 % of the UEs every 20 ms, the others every 100 ms)", UniformPeriod);
+  cmd.AddValue ("RxFile", "With UdpFiles, also write RxFile.txt (one row per application reception)", enableRxFile);
+  cmd.AddValue ("RxTimeResolution", "Time resolution of ReceivedLog.txt, s", RxTimeResolution);
+  cmd.AddValue ("RxLog", "Write ReceivedLog.txt (one row per reception, large in dense runs)", RxLog);
   scenario.AddOptions (cmd);
 
 
@@ -1138,6 +1195,43 @@ ns3::RunV2xScenario (int argc, char *argv[], V2xScenario &scenario)
   if (RxCresel)
     NS_ASSERT_MSG(false, "Rx Cresel is not available");
 
+  uint32_t rcsScPerSlot = 0, rcsFrameSlots = 0, rcsContentionSlots = 0, rcsScPerFrame = 0, rcsSubcarriersResolved = 0;
+  NrV2XRcsContention::ToneMode rcsToneMode = NrV2XRcsContention::TONE_ALL;
+  if (Rcs)
+  {
+    NS_ABORT_MSG_IF (DynamicSchedulingMode2 || AdaptiveSchedulingMode2 || FrequencyReuse
+                     || ReTranmissions || ReEvaluation || AllSlots_ReEvaluation || UMH_ReEvaluation
+                     || AdaptiveRRI || Pkeep != 0.0 || RxCresel || randomV2VSelection,
+                     "RCS cannot be combined with Mode 2 sensing/SPS flags (--Dynamic, --Adaptive, "
+                     "--FreqReuse, --ReTx, --ReEvaluation, --AllSlots, --UMH, --AdaptiveRRI, --pkeep, "
+                     "--useRxCresel, --randomV2VSelection)");
+    if (!SchedulerMap.empty ())
+      ValidateRcsSchedulerMap (SchedulerMap);
+    NS_ABORT_MSG_IF (RcsRounds == 0, "RCS: require RcsRounds >= 1");
+    NS_ABORT_MSG_IF (RcsPrioritySigma <= 0.0, "RCS: require RcsPrioritySigma > 0");
+    NS_ABORT_MSG_IF (RcsFrame <= 0.0 || RcsContention <= 0.0 || RcsContention >= RcsFrame,
+                     "RCS: require 0 < RcsContention (" << RcsContention << " ms) < RcsFrame (" << RcsFrame << " ms)");
+    double slotMs = 1.0 / SCS_factor[OFDM_numerology];
+    rcsScPerSlot = channelBW_RBs / subchannelSize;
+    rcsFrameSlots = (uint32_t) std::lround (RcsFrame / slotMs);
+    rcsContentionSlots = (uint32_t) std::lround (RcsContention / slotMs);
+    NS_ABORT_MSG_IF (std::abs (rcsFrameSlots * slotMs - RcsFrame) > 1e-6
+                     || std::abs (rcsContentionSlots * slotMs - RcsContention) > 1e-6,
+                     "RCS: RcsFrame and RcsContention must be multiples of slot duration (" << slotMs << " ms)");
+    NS_ABORT_MSG_IF (rcsContentionSlots == 0 || rcsFrameSlots <= rcsContentionSlots,
+                     "RCS: require at least 1 contention slot and 1 data slot per frame");
+    rcsScPerFrame = (rcsFrameSlots - rcsContentionSlots) * rcsScPerSlot;
+    rcsSubcarriersResolved = RcsSubcarriers ? RcsSubcarriers : rcsScPerSlot * subchannelSize * 12 / 3;
+    NS_ABORT_MSG_IF (RcsGroups == 0 || rcsScPerFrame % RcsGroups != 0,
+                     "RCS: J = " << RcsGroups << " does not divide K = " << rcsScPerFrame);
+    if (RcsTone == "range")
+      rcsToneMode = NrV2XRcsContention::TONE_RANGE;
+    else if (RcsTone == "power")
+      rcsToneMode = NrV2XRcsContention::TONE_POWER;
+    else
+      NS_ABORT_MSG_IF (RcsTone != "all", "RcsTone must be all, range or power");
+  }
+
 
   //------------------- Configure the output path ---------------------------------------------------------
   
@@ -1186,10 +1280,13 @@ ns3::RunV2xScenario (int argc, char *argv[], V2xScenario &scenario)
   readme << " - IBE = " << IBE << std::endl;
   readme << " - SubChannel size = " << subchannelSize << " RBs" << std::endl;
   readme << " - Channel BW = " << channelBW << " MHz. Channel BW = " << channelBW_RBs << " RBs" << std::endl;
-  readme << " - Re-evaluation = " << ReEvaluation << std::endl;
-  readme << " --- UMH variant = " << UMH_ReEvaluation << std::endl;
-  readme << " --- All slots variant = " << AllSlots_ReEvaluation << std::endl;
-  readme << " - Re-tranmissions = " << ReTranmissions << std::endl;
+  readme << " - Re-evaluation = " << (Rcs ? 0 : (int) ReEvaluation) << std::endl;
+  if (!Rcs)
+  {
+    readme << " --- UMH variant = " << UMH_ReEvaluation << std::endl;
+    readme << " --- All slots variant = " << AllSlots_ReEvaluation << std::endl;
+  }
+  readme << " - Re-tranmissions = " << (Rcs ? 0 : (int) ReTranmissions) << std::endl;
   readme << " - Periodic traffic = " << PeriodicTraffic << std::endl;
   readme << " - Aperiodic traffic = " << AperiodicTraffic << std::endl;
   readme << " - Mixed traffic = " << MixedTraffic << std::endl;
@@ -1207,17 +1304,23 @@ ns3::RunV2xScenario (int argc, char *argv[], V2xScenario &scenario)
     readme << " --- Custom PDB set to " << inputPDB << " ms" << std::endl;
   
   readme << " - MAC layer:" << std::endl;
-  readme << " --- Dynamic scheduling " << DynamicSchedulingMode2 << std::endl;
+  if (Rcs)
+  {
+    readme << " --- Scheduler = RCS (priorityAware=" << RcsPriorityAware << ")" << std::endl;
+  }
+  else
+  {
+    readme << " --- Dynamic scheduling " << DynamicSchedulingMode2 << std::endl;
 
-  if (avgRRI)
-    readme << " --- Average RRI " << std::endl;
-  else 
-    readme << " --- Minimum RRI " << std::endl;   
+    if (avgRRI)
+      readme << " --- Average RRI " << std::endl;
+    else 
+      readme << " --- Minimum RRI " << std::endl;   
 
-
-  readme << " - RSRP threshold = " << MAC_RSRPthreshold << " dBm" << std::endl;
-  readme << " - Pkeep = " << Pkeep << std::endl;
-  readme << " - Adaptive RRI = " << AdaptiveRRI << std::endl;
+    readme << " - RSRP threshold = " << MAC_RSRPthreshold << " dBm" << std::endl;
+    readme << " - Pkeep = " << Pkeep << std::endl;
+    readme << " - Adaptive RRI = " << AdaptiveRRI << std::endl;
+  }
   readme << " - RSSI threshold = " << CBR_RSSIthreshold << " dBm" << std::endl;
   readme << " - PHY sensitivity = " << RefSensitivity << " dBm" << std::endl;
 
@@ -1315,7 +1418,8 @@ ns3::RunV2xScenario (int argc, char *argv[], V2xScenario &scenario)
   Config::SetDefault ("ns3::NrV2XSpectrumPhy::ReferenceSensitivity", DoubleValue (RefSensitivity));  
   Config::SetDefault ("ns3::NrV2XSpectrumPhy::CtrlErrorModelEnabled", BooleanValue (CtrlErrorModelEnabled));  // Set but not used
   Config::SetDefault ("ns3::NrV2XSpectrumPhy::CtrlFullDuplexEnabled", BooleanValue (!CtrlErrorModelEnabled)); // Set but not used
-  Config::SetDefault ("ns3::NrV2XSpectrumPhy::SaveCollisionLossesUnimore", BooleanValue (true)); //fare var apposta   // Enable the collision and propagation loss event saving
+  Config::SetDefault ("ns3::NrV2XSpectrumPhy::RxTimeResolution", DoubleValue (RxTimeResolution));
+  Config::SetDefault ("ns3::NrV2XSpectrumPhy::SaveCollisionLossesUnimore", BooleanValue (RxLog)); //fare var apposta   // Enable the collision and propagation loss event saving
 
   // Used for 
   Config::SetDefault ("ns3::NrV2XUeMac::RandomV2VSelection", BooleanValue (randomV2VSelection));
@@ -1323,6 +1427,8 @@ ns3::RunV2xScenario (int argc, char *argv[], V2xScenario &scenario)
   NS_LOG_INFO ("Starting network configuration...");
 
   Config::SetDefault ("ns3::NistLteRlcUm::MaxTxBufferSize", StringValue ("100000"));
+  if (Rcs)
+    Config::SetDefault ("ns3::NistLteRlcUm::KeepOnlyNewestSdu", BooleanValue (true));
   Config::SetDefault ("ns3::DropTailQueue::MaxPackets", UintegerValue (10000000)); // In order not to run out of packets ;)
  
 
@@ -1345,6 +1451,33 @@ ns3::RunV2xScenario (int argc, char *argv[], V2xScenario &scenario)
   Config::SetDefault ("ns3::NrV2XUeMac::SubchannelSize", UintegerValue (subchannelSize)); 
   Config::SetDefault ("ns3::NrV2XUeMac::RBsBandwidth", UintegerValue (channelBW_RBs)); 
   Config::SetDefault ("ns3::NrV2XUeMac::SlotDuration", DoubleValue (1.0/SCS_factor[OFDM_numerology])); 
+  if (Rcs)
+  {
+    Config::SetDefault ("ns3::NrV2XUeMac::Rcs", BooleanValue (true));
+    Config::SetDefault ("ns3::NrV2XUeMac::RcsFrame", DoubleValue (RcsFrame));
+    Config::SetDefault ("ns3::NrV2XUeMac::RcsContentionTime", DoubleValue (RcsContention));
+    Config::SetDefault ("ns3::NrV2XRcsContention::Groups", UintegerValue (RcsGroups));
+    Config::SetDefault ("ns3::NrV2XRcsContention::Rounds", UintegerValue (RcsRounds));
+    Config::SetDefault ("ns3::NrV2XRcsContention::Subcarriers", UintegerValue (rcsSubcarriersResolved));
+    Config::SetDefault ("ns3::NrV2XRcsContention::ScPerFrame", UintegerValue (rcsScPerFrame));
+    Config::SetDefault ("ns3::NrV2XRcsContention::ScPerSlot", UintegerValue (rcsScPerSlot));
+    Config::SetDefault ("ns3::NrV2XRcsContention::ToneMode", EnumValue (rcsToneMode));
+    Config::SetDefault ("ns3::NrV2XRcsContention::ToneRange", DoubleValue (RcsToneRange));
+    Config::SetDefault ("ns3::NrV2XRcsContention::ToneThreshold", DoubleValue (RcsToneThreshold));
+    Config::SetDefault ("ns3::NrV2XRcsContention::TonePower", DoubleValue (RcsTonePower));
+    Config::SetDefault ("ns3::NrV2XRcsContention::PriorityAware", BooleanValue (RcsPriorityAware));
+    Config::SetDefault ("ns3::NrV2XRcsContention::PrioritySigma", DoubleValue (RcsPrioritySigma));
+    Config::SetDefault ("ns3::NrV2XRcsContention::OutputPath", StringValue (outputPath));
+    Config::SetDefault ("ns3::NrV2XUePhy::CbrResourceRatio",
+                        DoubleValue ((double) (rcsFrameSlots - rcsContentionSlots) / rcsFrameSlots));
+    std::ofstream rcsReadme ((outputPath + "simREADME.txt").c_str (), std::ios_base::app);
+    rcsReadme << " - RCS: J = " << RcsGroups << ", r = " << RcsRounds << ", M = " << rcsSubcarriersResolved
+              << ", K = " << rcsScPerFrame << " (" << rcsFrameSlots - rcsContentionSlots << " data slots x "
+              << rcsScPerSlot << " sub-channels), m = " << rcsSubcarriersResolved / RcsGroups
+              << ", w = " << rcsScPerFrame / RcsGroups << ", tones heard: " << RcsTone
+              << ", priorityAware: " << RcsPriorityAware << std::endl;
+    rcsReadme.close ();
+  }
   Config::SetDefault ("ns3::NrV2XUeMac::NumerologyIndex", UintegerValue (OFDM_numerology)); 
 
   Config::SetDefault ("ns3::NrV2XSpectrumPhy::SubchannelSize", UintegerValue (subchannelSize)); 
@@ -1413,6 +1546,10 @@ ns3::RunV2xScenario (int argc, char *argv[], V2xScenario &scenario)
   Ptr<NrV2XPropagationLossModel> Sl3GPPChannelMatrix = CreateObject<NrV2XPropagationLossModel> ();
 
   Config::SetDefault ("ns3::NrV2XSpectrumPhy::ChannelMatrix", PointerValue (Sl3GPPChannelMatrix)); 
+  if (Rcs)
+  {
+    NrV2XRcsContention::Get ()->SetPropagationLossModel (Sl3GPPChannelMatrix);
+  }
 
  
 
@@ -1628,7 +1765,7 @@ ns3::RunV2xScenario (int argc, char *argv[], V2xScenario &scenario)
        Ptr<Node> node = *L;
        ID = node->GetId ();
 //       if (ID % 2 == 0)   
-       if (ID % ModuloSplit <= 1)   
+       if (UniformPeriod == 0 && ID % ModuloSplit <= 1)   
        {
          if (inputPDB != 0)
            PDB_Periodic.push_back(inputPDB);
@@ -1645,7 +1782,7 @@ ns3::RunV2xScenario (int argc, char *argv[], V2xScenario &scenario)
          else
            PDB_Periodic.push_back(100);
 //           PDB_Periodic.push_back(20);
-         Periodic_Tgen.push_back(100);
+         Periodic_Tgen.push_back(UniformPeriod ? UniformPeriod : 100);
 //         Periodic_Tgen.push_back(20);
        }
      } 
@@ -1691,6 +1828,10 @@ ns3::RunV2xScenario (int argc, char *argv[], V2xScenario &scenario)
     Ptr<NetDevice> dev = node->GetDevice(0);
     Ptr<NistLteUeNetDevice> netDev = dev->GetObject<NistLteUeNetDevice>();
     Ptr<NrV2XUeMac> mac = netDev->GetMac();
+    BooleanValue macRcs;
+    mac->GetAttribute ("Rcs", macRcs);
+    NS_ABORT_MSG_IF (macRcs.Get () && !Rcs,
+                     "Set --Rcs=1 instead of --ns3::NrV2XUeMac::Rcs=true so RCS geometry, channel model, and validation run");
 
     if (FrequencyReuse)
       mac->CopySubchannelsMap(SubchannelIndexMap);

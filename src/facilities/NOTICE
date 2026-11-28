@@ -1,0 +1,34 @@
+Facilities module: sources of ported code and their licenses
+=============================================================
+
+The facilities module is GPLv2, like ns-3 and MoReV2X. Ported files keep their
+original copyright headers and add a line "Ported from VaN3Twin <path> at <commit>".
+Every ported path is listed below with the commit it came from.
+
+Licenses checked 2026-11-27 (stage S0, docs/designs/etsi-facilities.md section 10)
+------------------------------------------------------------------------------
+
+1. DriveX-devs/VaN3Twin (https://github.com/DriveX-devs/VaN3Twin)
+   License: GPL-2.0 (GitHub license detection; LICENSE and license_gplv2.txt at the root).
+   Compatible with GPLv2: yes.
+   Reference commit: master be08085419b1ce41a9abc1c722eee92f9b489598 (2026-11-23).
+
+2. FORESEE SUMO files, VaN3Twin src/automotive/examples/sumo_files_v2v_foresee/
+   (cars.rou.xml, map.net.xml, map.sumo.cfg, vehicleFlow.py, view.view.xml)
+   No license file of their own in the folder; covered by the VaN3Twin repository
+   license (GPL-2.0). Last commit touching the folder:
+   9bc2b91f35c9df5c88d5fbad8028b375c493e602.
+   Compatible with GPLv2: yes.
+
+3. TianzhenLi/Intelligent-Intersection (https://github.com/TianzhenLi/Intelligent-Intersection)
+   License: NONE. No LICENSE file, no license detected by GitHub, no license or
+   copyright statement in README.md (last push 2020-06-17).
+   Without a license no right to copy is granted, so nothing from this repository
+   is copied (design section 10). Decision pending (Hadi), needed before S7:
+   ask the author for a license, or build the S7 junction from scratch with SUMO
+   tools (netgenerate / netedit), using the repository only as a description.
+
+Ported paths
+------------
+
+(none yet: S0 copies no code)

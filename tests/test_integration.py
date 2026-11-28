@@ -485,5 +485,18 @@ class ParameterSweep(ScratchRuns):
         self.assertEqual(os.path.getmtime(marker), stamp, "a finished run must not start again")
 
 
+class Fingerprint(unittest.TestCase):
+    """T-FP-1 (docs/designs/etsi-facilities.md N2): HIGHWAY, URBAN and the fixed QOS smoke run
+    give the hashes recorded on develop 77ab3a1 in tests/baselines/fingerprint.txt. A change
+    meant to alter default behaviour updates that file in the same commit, and says so."""
+
+    def test_default_runs_match_the_recorded_fingerprints(self):
+        done = subprocess.run([os.path.join(ROOT, "tools", "fingerprint.sh")], cwd=ROOT, timeout=TIMEOUT,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.assertEqual(done.returncode, 0, done.stdout[-3000:])
+        expected = open(os.path.join(ROOT, "tests", "baselines", "fingerprint.txt")).read().split()
+        self.assertEqual(done.stdout.split(), expected)
+
+
 if __name__ == "__main__":
     unittest.main()

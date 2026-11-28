@@ -34,6 +34,7 @@
 # MoReV2X local artefacts
 /build/
 /results/
+/traces/
 /.venv/
 /.local/
 /.gate-stamp
@@ -46,5 +47,6 @@ __pycache__/
 /tagFile.txt
 /*.pcap
 /*.tr
+/docs/figures/rcs/
 /docs/figures/qos/
 /docs/notebooks/src/

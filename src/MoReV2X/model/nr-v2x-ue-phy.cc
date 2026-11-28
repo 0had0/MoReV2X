@@ -222,6 +222,7 @@ NrV2XUePhy::NrV2XUePhy (Ptr<NrV2XSpectrumPhy> dlPhy, Ptr<NrV2XSpectrumPhy> ulPhy
   //added for V2X
   m_CBRCheckingPeriod = 0.5;
   m_CBRCheckingInterval = 0.0;
+  m_cbrResourceRatio = 1.0;
 
   DoReset ();
 }
@@ -431,6 +432,11 @@ NrV2XUePhy::GetTypeId (void)
 		   DoubleValue (3500.0),
 		   MakeDoubleAccessor (&NrV2XUePhy::m_cbrMaxX),
 		   MakeDoubleChecker<double> ())
+    .AddAttribute ("CbrResourceRatio",
+                   "Fraction of slots available for sidelink data/control (e.g. excluding RCS contention slots)",
+                   DoubleValue (1.0),
+                   MakeDoubleAccessor (&NrV2XUePhy::m_cbrResourceRatio),
+                   MakeDoubleChecker<double> (0.01, 1.0))
 
 
 
@@ -899,7 +905,8 @@ NrV2XUePhy::UnimoreEvaluateCBR (uint16_t frameNo, uint16_t subframeNo)
   uint16_t N_subCh = std::floor(m_BW_RBs / m_nsubCHsize); // Consider the subchannels according to 3GPP 38.215
  // uint16_t N_totalRBs = m_BW_RBs;
   uint16_t CBR_window_slots = 100/m_slotDuration;
-  uint16_t N_Resources = CBR_window_slots*N_subCh, counter = 0;
+  uint16_t N_Resources = std::max<uint16_t> (1, std::lround (CBR_window_slots * N_subCh * m_cbrResourceRatio));
+  uint16_t counter = 0;
 
 //  double RSSIthresh = -88.0; // in dBm
 //  NS_LOG_UNCOND("Ref sensitivity = " << m_rxSensitivity << ", RSSIthresh = " << m_RSSIthresh);
@@ -964,7 +971,7 @@ NrV2XUePhy::UnimoreEvaluateCBR (uint16_t frameNo, uint16_t subframeNo)
 
   CBRInfo tmp;
   tmp.nodeId = m_rnti;
-  tmp.CBRvalue = (float)counter/N_Resources;
+  tmp.CBRvalue = std::min (1.0f, (float) counter / N_Resources);
   tmp.time = Simulator::Now ().GetSeconds ();
   
   NrV2XUePhy::CBRValues.push_back(tmp);
@@ -1460,18 +1467,45 @@ NrV2XUePhy::SubframeIndication (uint32_t frameNo, uint32_t subframeNo)
             }
           } //END if((*msgIt)->GetMessageType () == NistLteControlMessage::SCI_V2X)
           std::list<SidelinkCommResourcePool::V2XSidelinkTransmissionInfo>::iterator txIt = m_slTxPoolInfo.m_currentV2XGrants.begin()->second.m_v2xTx.begin ();
-          /*  txIt -> subframe.frameNo++; 
+          /*  txIt -> subframe.frameNo++;
               txIt -> subframe.subframeNo++;
-          */ 
+          */
           NS_LOG_INFO(m_slTxPoolInfo.m_currentV2XGrants.begin()->second.m_v2xTx.size());
-          while ((txIt->subframe.frameNo < frameNo || (txIt->subframe.frameNo == frameNo && txIt->subframe.subframeNo < subframeNo)) && txIt->nbRbPssch!=0)
+          while (txIt != m_slTxPoolInfo.m_currentV2XGrants.begin()->second.m_v2xTx.end () &&
+                 (txIt->subframe.frameNo < frameNo || (txIt->subframe.frameNo == frameNo && txIt->subframe.subframeNo < subframeNo)) && txIt->nbRbPssch!=0)
           {
             txIt = m_slTxPoolInfo.m_currentV2XGrants.begin()->second.m_v2xTx.erase (txIt);
-            if (txIt == m_slTxPoolInfo.m_currentV2XGrants.begin()->second.m_v2xTx.end()) 
+            if (txIt == m_slTxPoolInfo.m_currentV2XGrants.begin()->second.m_v2xTx.end())
             {
               NS_LOG_ERROR ("Reached end of transmission list");
             }
           }
+          // The transmission list can run dry when a superseding grant replaced
+          // the pending slots: nothing is left to transmit in this subframe.
+          if (txIt == m_slTxPoolInfo.m_currentV2XGrants.begin()->second.m_v2xTx.end ())
+          {
+            NS_LOG_ERROR ("No V2X transmission opportunity left in the grant for SF(" << frameNo << "," << subframeNo << "), skipping");
+            m_slTxPoolInfo.m_currentV2XGrants.clear ();
+            // Same subframe progression as the function tail, plus the
+            // self-reschedule that keeps the indication chain alive.
+            m_subframeNo = subframeNo;
+            ++subframeNo;
+            if (subframeNo > 10)
+            {
+              ++frameNo;
+              if (frameNo > 1024)
+              {
+                frameNo = 1;
+              }
+              subframeNo = 1;
+            }
+            Simulator::Schedule (Seconds (GetTti ()), &NrV2XUePhy::SubframeIndication, this, frameNo, subframeNo);
+            return;
+          }
+          // Save the transmission geometry before consuming the list entry: it is
+          // erased below but still needed by StoreTxInfo at the end of the block.
+          uint16_t txRbStartPssch = txIt->rbStartPssch;
+          uint16_t txNbRbPssch = txIt->nbRbPssch;
           NS_ASSERT (txIt != m_slTxPoolInfo.m_currentV2XGrants.begin()->second.m_v2xTx.end()); //must be at least one element
           NS_LOG_INFO ("txIt->subframe.frameNo = " << txIt->subframe.frameNo << ", txIt->subframe.subframeNo = " << txIt->subframe.subframeNo);
           NS_ASSERT_MSG (txIt->subframe.frameNo == frameNo && txIt->subframe.subframeNo == subframeNo, "Found " << txIt->subframe.frameNo << "/" << txIt->subframe.subframeNo); //there must be an opportunity in this subframe
@@ -1528,7 +1562,7 @@ NrV2XUePhy::SubframeIndication (uint32_t frameNo, uint32_t subframeNo)
               currentSFInfo.frameNo = frameNo; 
               currentSFInfo.subframeNo = subframeNo; 
             //  m_uePhySapUser -> StoreTxInfo (currentSFInfo, (uint16_t) txIt->rbStartPscch, (uint16_t) (2 + txIt->nbRbPssch)); //Mode 4
-              m_uePhySapUser -> StoreTxInfo (currentSFInfo, txIt->rbStartPssch, txIt->nbRbPssch); 
+              m_uePhySapUser -> StoreTxInfo (currentSFInfo, txRbStartPssch, txNbRbPssch);
             //  std::cin.get();
             }
           }  // END if (!mibSLfound)

@@ -45,6 +45,7 @@ NS_OBJECT_ENSURE_REGISTERED (NistLteRlcUm);
 NistLteRlcUm::NistLteRlcUm ()
   : m_maxTxBufferSize (10 * 1024),
     m_keepOnlyNewestSdu (false),
+    m_lastReportedHeadId (0),
     m_txBufferSize (0),
     m_sequenceNumber (0),
     m_vrUr (0),
@@ -107,6 +108,10 @@ void
 NistLteRlcUm::DoTransmitPdcpPdu (Ptr<Packet> p)
 {
   NS_LOG_FUNCTION (this << m_rnti << (uint32_t) m_lcid << p->GetSize ());
+
+  // Free the queue of SDUs that can no longer meet their PDB before the new
+  // SDU lines up behind them (TS 38.321 §5.22.1.3; queue-mode channels only).
+  DiscardExpiredSdus ();
 
   if (m_keepOnlyNewestSdu && !m_txBuffer.empty ())
     {
@@ -182,6 +187,10 @@ NistLteRlcUm::DoNotifyTxOpportunity (uint32_t bytes, uint8_t layer, uint8_t harq
       return;
     }
 
+  // Never serve an SDU whose PDB has already elapsed (TS 38.321 §5.22.1.3,
+  // queue-mode channels only): drop it and serve whatever is still live.
+  DiscardExpiredSdus ();
+
   Ptr<Packet> packet = Create<Packet> ();
   NistLteRlcHeader rlcHeader;
 
@@ -211,6 +220,15 @@ NistLteRlcUm::DoNotifyTxOpportunity (uint32_t bytes, uint8_t layer, uint8_t harq
   m_txBufferSize -= (*(m_txBuffer.begin()))->GetSize ();
   NS_LOG_LOGIC ("txBufferSize      = " << m_txBufferSize );
   m_txBuffer.erase (m_txBuffer.begin ());
+
+  // One SL grant cycle serves exactly one whole RLC SDU per TB: the head SDU is
+  // transmitted whole on every slot of the cycle (TS 38.321 5.22.1.4.2 sends the
+  // same TB on all K slots; the payload stays identical because the served SDU
+  // is pushed back to the front of the queue). Never pack additional queued SDUs
+  // into the TB quantization slack and never fragment: a fragment landing on a
+  // retransmission slot leaves an unreassemblable continuation at the receiver.
+  // No-op for single-SDU queues, which is the keep-only-newest behaviour.
+  nextSegmentSize = std::min (nextSegmentSize, firstSegment->GetSize ());
 
   while ( firstSegment && (firstSegment->GetSize () > 0) && (nextSegmentSize > 0) )
     {
@@ -460,7 +478,12 @@ NistLteRlcUm::DoNotifyTxOpportunity (uint32_t bytes, uint8_t layer, uint8_t harq
   if ((uint8_t) harqId == 1) 
   {
     NS_LOG_LOGIC("Pushing back another packet for blind retransmissions");
-    m_txBuffer.push_back(copyPacket);
+    // Insert at the FRONT: every slot of the grant cycle must re-serve the same
+    // head SDU (TS 38.321 5.22.1.4.2 sends the same TB on all its slots). With
+    // a single-SDU queue this is identical to push_back, so keep-only-newest
+    // flows are unaffected; with queued SDUs it keeps the head stable instead
+    // of rotating a different SDU onto the retransmission slots.
+    m_txBuffer.insert (m_txBuffer.begin (), copyPacket);
     m_txBufferSize += copyPacket->GetSize ();
 //    std::cin.get();
   }
@@ -1231,8 +1254,55 @@ NistLteRlcUm::ReassembleSnInterval (NistSequenceNumber10 lowSeqNumber, NistSeque
 
 
 void
+NistLteRlcUm::DiscardExpiredSdus (void)
+{
+  // TS 38.321 §5.22.1.3: an SL SDU that can no longer meet its packet delay
+  // budget shall be discarded instead of lingering in the queue. Only the
+  // queue-mode logical channels (!m_keepOnlyNewestSdu) are cleaned: a
+  // KeepOnlyNewestSdu queue holds at most one fresh SDU by construction and
+  // implements freshness by replacement.
+  if (m_keepOnlyNewestSdu)
+    {
+      return;
+    }
+
+  std::vector < Ptr<Packet> >::iterator it = m_txBuffer.begin ();
+  while (it != m_txBuffer.end ())
+    {
+      NrV2XTag v2xTag;
+      if ((*it)->FindFirstMatchingByteTag (v2xTag))
+        {
+          double elapsedMs = (Simulator::Now ().GetSeconds () - v2xTag.GetGenTime ()) * 1000.0;
+          if (elapsedMs > v2xTag.GetPdb ())
+            {
+              std::ofstream dropLog ((m_outputPath + "MacDropLog.txt").c_str (), std::ios_base::app);
+              dropLog << m_rnti << "," << Simulator::Now ().GetSeconds () << "," << v2xTag.GetPacketId () << ","
+                      << v2xTag.GetGenTime () << "," << v2xTag.GetPdb () << "," << (*it)->GetSize () << ",pdb-expired" << std::endl;
+              NS_LOG_LOGIC ("Discarding PDB-expired SDU " << v2xTag.GetPacketId ()
+                            << " (elapsed " << elapsedMs << " ms > PDB " << v2xTag.GetPdb () << " ms)");
+              m_txBufferSize -= (*it)->GetSize ();
+              it = m_txBuffer.erase (it);
+            }
+          else
+            {
+              ++it;
+            }
+        }
+      else
+        {
+          // Untagged SDU: no PDB is known, keep it (legacy behaviour).
+          ++it;
+        }
+    }
+}
+
+void
 NistLteRlcUm::DoReportBufferNistStatus (void)
 {
+  // Report only what is still schedulable: an expired head would trigger a
+  // selection for a packet that can never meet its PDB (TS 38.321 §5.22.1.3).
+  DiscardExpiredSdus ();
+
   Time holDelay (0);
   uint32_t queueSize = 0;
  // uint8_t V2XMessageType = 0x02; //fake 
@@ -1264,6 +1334,11 @@ NistLteRlcUm::DoReportBufferNistStatus (void)
             r.isNewV2X = true;
             r.V2XGenTime = v2xTag.GetGenTime();
             r.V2XPacketID = v2xTag.GetPacketId();
+            // A report of the same head SDU is housekeeping (rbs re-report of a
+            // queued or re-served head), not new data: only a changed head
+            // triggers a new aperiodic selection at the MAC.
+            r.isNewV2X = (v2xTag.GetPacketId () != m_lastReportedHeadId);
+            m_lastReportedHeadId = v2xTag.GetPacketId ();
         }
     }
 

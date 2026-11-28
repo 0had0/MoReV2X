@@ -28,6 +28,9 @@
 
 
 #include "nr-v2x-adaptive-reservation.h"
+#include "nr-v2x-rcs-contention.h"
+#include <ns3/mobility-model.h>
+#include <fstream>
 #include <map>
 #include <set>
 
@@ -458,6 +461,21 @@ private:
   
     Ptr<PacketBurst> m_miSlHarqProcessPacket; // Packets under trasmission of the SL HARQ process
 
+    struct RcsFlowState
+    {
+      int64_t packetId = -1;     ///< packet currently tracked by RCS, -1 if none
+      double genMs = 0.0;
+      double pdb = 0.0;
+      uint16_t neededScs = 1;
+      uint16_t contendedScs = 1; ///< neededScs snapshot registered for frameIndex
+      uint8_t priority = 0;
+      uint64_t frameIndex = 0;   ///< frame of active contention or earliest next attempt
+      uint32_t contentions = 0;
+      bool waiting = false;      ///< waiting for free frame or higher-priority contention
+      bool contended = false;    ///< registered in NrV2XRcsContention for frameIndex
+    };
+    RcsFlowState m_rcsState;
+
    //fields for V2X communication
    
   };
@@ -651,6 +669,17 @@ private:
 
   bool m_reEvaluation;
 
+  // Repeated Contention Scheduling (RCS, Rolich et al. 2026), see nr-v2x-rcs-contention.h
+  bool m_rcs;                    ///< RCS replaces the sensing-based selection
+  double m_rcsFrame;             ///< frame duration Tf (ms)
+  double m_rcsContentionTime;    ///< contention time at the start of each frame (ms)
+  bool m_rcsHeld;                ///< one flow on this UE holds a frame registration in NrV2XRcsContention
+  uint64_t m_rcsHeldFrame;       ///< frame held by m_rcsHeldDst
+  uint32_t m_rcsHeldDst;         ///< destination L2 id holding m_rcsHeldFrame
+  bool m_rcsDiscard;             ///< the next PDU from RLC is dropped, not sent
+  Ptr<MobilityModel> m_rcsMobility;
+  static std::ofstream s_rcsLog;
+
   V2XSidelinkGrant m_aperiodicV2XGrant; //aperiodic V2X grant
   V2XSidelinkGrant m_tmpV2XGrant; //aperiodic V2X grant
 
@@ -717,6 +746,22 @@ private:
   */
   //V2XSidelinkGrant V2XSelectResources (uint32_t frameNo, uint32_t subframeNo, V2XSidelinkGrant V2XGrant, uint32_t pdb, uint32_t p_rsvp, uint8_t v2xMessageType, uint8_t v2xTrafficType, uint16_t ReselectionCounter, uint16_t PacketSize, uint16_t ReservationSize);
   V2XSidelinkGrant V2XSelectResources (uint32_t frameNo, uint32_t subframeNo, double pdb, double p_rsvp, uint8_t v2xMessageType, uint8_t v2xTrafficType, uint16_t ReselectionCounter, uint16_t PacketSize, uint16_t ReservationSize, reselectionTrigger V2Xtrigger);
+
+  /// RCS: join the contention of the next frame, read its result, build a one-shot grant or drop
+  void RcsSchedule (std::map <uint32_t, PoolInfo>::iterator poolIt,
+                    std::map <SidelinkLcIdentifier, NistLteMacSapProvider::NistReportBufferNistStatusParameters>::iterator itBsr,
+                    uint32_t frameNo, uint32_t subframeNo);
+  /// RCS: the packet missed its delay budget; RLC hands it over and it is discarded (logged to MacDropLog.txt)
+  void RcsDrop (std::map <uint32_t, PoolInfo>::iterator poolIt,
+                std::map <SidelinkLcIdentifier, NistLteMacSapProvider::NistReportBufferNistStatusParameters>::iterator itBsr,
+                uint8_t reason, const std::string &dropReason);
+  /// RCS: register a flow in contention and update UE ownership state
+  void RcsRegisterFlow (Ptr<NrV2XRcsContention> contention, std::map <uint32_t, PoolInfo>::iterator poolIt,
+                        uint64_t frameIndex);
+  /// RCS: one line of RcsLog.txt
+  void RcsLog (uint64_t packetId, double genTime, uint64_t frame, uint32_t contentions,
+               uint8_t outcome, int32_t sc, double delay, int32_t group, uint8_t priority, uint16_t neededScs);
+  static void RcsCloseLog (void);
 
   V2XSidelinkGrant V2XChangeResources (V2XSidelinkGrant OriginalGrant, std::vector<uint16_t> GrantsToChangeIndex, std::vector<uint16_t> OkGrantsIndex, uint32_t frameNo, uint32_t subframeNo, double pdb, uint16_t PacketSize, uint16_t ReservationSize, reselectionTrigger V2Xtrigger);
 

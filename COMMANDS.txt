@@ -139,6 +139,24 @@ netconvert --node-files highway.nod.xml --edge-files highway.edg.xml -o highway.
 cd -
 
 
+MCM SCENARIOS (smart-intersection MCM replay, PPPP 3/4/5, numerology 1, 20 MHz, MCS 14)
+-------------------------------------------------------------------------------------
+Replays a coordinated SUMO run of the MCS-Smart-Intersection study message-for-message
+on Mode 2: CAM/INTENT/EXECUTION_STATUS broadcasts plus the RSU-coordinated
+REQUEST/RESPONSE/ACK/TERM negotiation. Pipeline and class table: tools/mcm/README.md.
+
+Export a run (in the MCS-Smart-Intersection repo):
+  run_simulation.py --density 0.3 --seed 1 --out logs/ns3export/d0.3_s1 --fcd
+  tools/mcm/make_traces.py --run <mcs>/logs/ns3export/d0.3_s1 \
+      --net <mcs>/sim_config/twoWay6lanes.net.xml --out traces/mcm_d0.3_s1
+
+Run it here:
+  build/optimized/scratch/MCM --trace=traces/mcm_d0.3_s1 --simTime=300 --Urban=1
+  results/mcm/ has AppTxLog.txt (one row per replayed packet) and the MoReV2X logs
+  (ReceivedLog.txt carries the PRR/PDB data). Blind retx match the study's BLER sweep:
+  2 for the negotiation classes (K = 3), none for the periodic broadcasts.
+
+
 QOS SCENARIOS (multi-class traffic, PQI 21/22/23/89/90/91, numerology 2, 20 MHz, MCS 14)
 -------------------------------------------------------------------------------------------
 Definitions, configuration and launch: docs/notebooks/10_qos_definitions.ipynb

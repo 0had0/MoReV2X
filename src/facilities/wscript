@@ -1,0 +1,21 @@
+## -*- Mode: python; py-indent-offset: 4; indent-tabs-mode: nil; coding: utf-8; -*-
+# ETSI facilities layer (docs/designs/etsi-facilities.md). Dependencies checked against
+# src/MoReV2X/wscript ('MoReV2X') and src/traci/wscript ('traci').
+
+def build(bld):
+    module = bld.create_ns3_module('facilities', ['core', 'network', 'internet', 'mobility', 'MoReV2X', 'traci'])
+    module.source = [
+        'helper/facilities-helper.cc',
+        ]
+
+    module_test = bld.create_ns3_module_test_library('facilities')
+    module_test.source = [
+        'test/facilities-test-suite.cc',
+        ]
+
+    headers = bld(features='ns3header')
+    headers.module = 'facilities'
+    headers.source = [
+        'model/optional.h',
+        'helper/facilities-helper.h',
+        ]
