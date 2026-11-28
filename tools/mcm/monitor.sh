@@ -72,24 +72,12 @@ campaign_status () {             # $1 = results root, $2 = label
 render () {
   echo "MCM adapter status  $(date '+%H:%M:%S')"
   echo "-------------------------------------------------"
-  echo "campaign 1 (d0.3, 20 MHz, 10-RB subchannels):"
-  campaign_status results/camp "d0.3"
-  echo "-------------------------------------------------"
-  echo "campaign 2 (d0.6, 10 MHz, 12-RB subchannels, keep_newest=1):"
-  campaign_status results/camp_d0.6_bw10 "d0.6"
-  echo "-------------------------------------------------"
   echo "campaign 3 (d0.6, 10 MHz, queue mode: keep_newest=0 for PQI 23, PDB 100 ms):"
   campaign_status results/camp_d0.6_bw10_kn0 "d0.6 kn0"
-  echo "-------------------------------------------------"
-  echo "single-seed reference runs (d0.3_s1):"
-  run_status results/mcm/           "baseline"
-  run_status results/mcmA_allsps/   "run A"
-  run_status results/mcmB_periodicsps/ "run B"
-  run_status results/mcmR_rcs/      "RCS"
   gate_status
   echo "-------------------------------------------------"
   echo "when a run is DONE: python3 tools/mcm/session_metrics.py \\"
-  echo "    --trace traces/mcm_d0.3_s1 --results <results dir>"
+  echo "    --trace traces/mcm_d0.6_s1 --results <results dir>"
 }
 
 if [ "${1:-}" = "-l" ]; then
