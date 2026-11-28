@@ -216,6 +216,7 @@ struct TxEvent
 {
   double timeS;
   uint32_t size;
+  uint32_t sessionId;
 };
 
 /**
@@ -239,12 +240,15 @@ ReadTraffic (const std::string &path, uint32_t nodeCount, uint32_t flowCount)
           continue;
         }
       std::vector<std::string> f = Split (line, ',');
-      NS_ABORT_MSG_IF (f.size () != 4, "Expected 4 columns in " << path << ", got " << f.size () << ": " << line);
+      NS_ABORT_MSG_IF (f.size () < 4 || f.size () > 5, "Expected 4 or 5 columns in " << path << ", got " << f.size () << ": " << line);
       uint32_t node = std::stoul (f[0]);
       uint32_t flow = std::stoul (f[2]);
       NS_ABORT_MSG_IF (node >= nodeCount, "traffic.csv node " << node << " outside the node pool");
       NS_ABORT_MSG_IF (flow >= flowCount, "traffic.csv flow " << flow << " has no class in the flows file");
-      perNode[node][flow].push_back ({std::stod (f[1]), static_cast<uint32_t> (std::stoul (f[3]))});
+      uint32_t session = (f.size () >= 5 && !f[4].empty () && f[4] != "\r")
+                             ? static_cast<uint32_t> (std::stoul (f[4]))
+                             : 0;
+      perNode[node][flow].push_back ({std::stod (f[1]), static_cast<uint32_t> (std::stoul (f[3])), session});
     }
   return perNode;
 }
@@ -283,11 +287,11 @@ private:
         if (e.timeS > 0.01)
           {
             // trace times are absolute: delay from now (app start), not from zero
-            Simulator::Schedule (Seconds (e.timeS) - Simulator::Now (), &McmTraceApp::SendOne, this, e.size);
+            Simulator::Schedule (Seconds (e.timeS) - Simulator::Now (), &McmTraceApp::SendOne, this, e.size, e.sessionId);
           }
         else
           {
-            SendOne (e.size);
+            SendOne (e.size, e.sessionId);
           }
       }
   }
@@ -301,7 +305,7 @@ private:
   // One logged MCM message, sent with the tag of its class. No g_active guard:
   // the trace only contains messages of vehicles on the road (a message can
   // trail the last 0.1 s mobility row by up to one grid step).
-  void SendOne (uint32_t size)
+  void SendOne (uint32_t size, uint32_t sessionId)
   {
     NrV2XTag tag;
     tag.SetGenTime (Simulator::Now ().GetSeconds ());
@@ -326,6 +330,14 @@ private:
     tag.SetNumHops (0);
     Ptr<Packet> packet = Create<Packet> (size);
     packet->AddByteTag (tag);
+    if (sessionId != 0)
+      {
+        // Negotiation message: identify its session so the RLC can keep the
+        // freshest SDU per session instead of per class.
+        NrV2XSessionTag sessionTag;
+        sessionTag.Set (sessionId);
+        packet->AddByteTag (sessionTag);
+      }
     g_txLog.push_back ({g_packetId, GetNode ()->GetId (), m_flow, Simulator::Now ().GetSeconds (), size});
     m_socket->Send (packet);
   }

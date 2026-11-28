@@ -15,7 +15,9 @@ Writes into --out:
                  the vehicles in order of first appearance, node V is the RSU,
                  static at the junction for the whole run.
   roles.csv      node_id,sumo_id,role,group,position  (role car or rsu)
-  traffic.csv    node_id,time_s,flow,app_bytes  one row per logged message;
+  traffic.csv    node_id,time_s,flow,app_bytes,session_id  one row per logged
+                 message; session_id is empty for non-negotiation messages
+                 and lets the RLC keep the freshest SDU per session;
                  flow indexes the rows of mcm_flows.csv
   mcm_flows.csv  the 23-column flows file of scratch/MCM.cc: one MCM message
                  class per row with the PPPP, PDB, RRI, scheduling, blind
@@ -188,11 +190,12 @@ def main():
             node = ids.get(station, rsu_node if station == "RSU-intersection" else None)
             if node is None:
                 sys.exit("station %s not in the FCD and not the RSU" % station)
-            traffic_rows.append([node, "%.3f" % m["t"], flows[m["msg_type"]], m["app_bytes"]])
+            traffic_rows.append([node, "%.3f" % m["t"], flows[m["msg_type"]], m["app_bytes"],
+                                 m["session_id"] if m["session_id"] is not None else ""])
             counts[m["msg_type"]] += 1
     with open(os.path.join(args.out, "traffic.csv"), "w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["node_id", "time_s", "flow", "app_bytes"])
+        writer.writerow(["node_id", "time_s", "flow", "app_bytes", "session_id"])
         writer.writerows(traffic_rows)
 
     # ---------------------------------------------------------------- classes

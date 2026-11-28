@@ -45,6 +45,7 @@ NS_OBJECT_ENSURE_REGISTERED (NistLteRlcUm);
 NistLteRlcUm::NistLteRlcUm ()
   : m_maxTxBufferSize (10 * 1024),
     m_keepOnlyNewestSdu (false),
+    m_headIsInFlight (false),
     m_lastReportedHeadId (0),
     m_txBufferSize (0),
     m_sequenceNumber (0),
@@ -113,20 +114,59 @@ NistLteRlcUm::DoTransmitPdcpPdu (Ptr<Packet> p)
   // SDU lines up behind them (TS 38.321 §5.22.1.3; queue-mode channels only).
   DiscardExpiredSdus ();
 
+  // KeepOnlyNewestSdu freshness by replacement, in two grains:
+  //  - session-tagged SDU (NrV2XSessionTag, e.g. an MCM REQUEST): evict only
+  //    the still-queued SDUs of the SAME session. A session's periodic repeat
+  //    (R3/R4 re-request) refreshes its own queued copy, while concurrent
+  //    sessions' messages stay queued untouched. This models the access-layer
+  //    per-session freshness a real negotiation client owns above PDCP;
+  //    TS 38.322 UM makes no delivery commitment, the eviction is
+  //    wire-invisible (the SDU is never transmitted) and the receiver has no
+  //    reordering obligation that a missing UM SDU could violate.
+  //  - untagged SDU (e.g. CAM/INTENT state broadcasts): the classic
+  //    whole-queue flush, the freshest message of the flow is kept.
+  // Same-TB guard (TS 38.321 5.22.1.4.2): while a grant cycle is on air its
+  // served SDU is pushed back at the queue front; those slots are announced
+  // and may not be abandoned, so the head is never evicted mid-cycle.
   if (m_keepOnlyNewestSdu && !m_txBuffer.empty ())
     {
-      std::ofstream dropLog ((m_outputPath + "MacDropLog.txt").c_str (), std::ios_base::app);
-      for (std::vector<Ptr<Packet> >::iterator old = m_txBuffer.begin (); old != m_txBuffer.end (); ++old)
+      NrV2XSessionTag newSession;
+      bool perSession = p->FindFirstMatchingByteTag (newSession) && newSession.Get () != 0;
+      std::vector<Ptr<Packet> >::iterator evictFrom = m_txBuffer.begin ();
+      if (m_headIsInFlight)
         {
-          NrV2XTag oldTag;
-          if ((*old)->FindFirstMatchingByteTag (oldTag))
+          evictFrom = (m_txBuffer.size () > 1) ? m_txBuffer.begin () + 1 : m_txBuffer.end ();
+        }
+      std::vector<std::vector<Ptr<Packet> >::iterator> victims;
+      for (std::vector<Ptr<Packet> >::iterator old = evictFrom; old != m_txBuffer.end (); ++old)
+        {
+          if (perSession)
             {
-              dropLog << m_rnti << "," << Simulator::Now ().GetSeconds () << "," << oldTag.GetPacketId () << ","
-                      << oldTag.GetGenTime () << "," << oldTag.GetPdb () << "," << (*old)->GetSize () << ",replaced" << std::endl;
+              NrV2XSessionTag queued;
+              if (!(*old)->FindFirstMatchingByteTag (queued) || queued.Get () != newSession.Get ())
+                {
+                  continue;  // a different session's or untagged SDU: keep it queued
+                }
+            }
+          victims.push_back (old);
+        }
+      if (!victims.empty ())
+        {
+          std::ofstream dropLog ((m_outputPath + "MacDropLog.txt").c_str (), std::ios_base::app);
+          for (std::vector<std::vector<Ptr<Packet> >::iterator>::reverse_iterator it = victims.rbegin ();
+               it != victims.rend (); ++it)
+            {
+              NrV2XTag oldTag;
+              if ((**it)->FindFirstMatchingByteTag (oldTag))
+                {
+                  dropLog << m_rnti << "," << Simulator::Now ().GetSeconds () << "," << oldTag.GetPacketId () << ","
+                          << oldTag.GetGenTime () << "," << oldTag.GetPdb () << "," << (**it)->GetSize ()
+                          << "," << (perSession ? "replaced-session" : "replaced") << std::endl;
+                }
+              m_txBufferSize -= (**it)->GetSize ();
+              m_txBuffer.erase (*it);
             }
         }
-      m_txBuffer.clear ();
-      m_txBufferSize = 0;
     }
   if (m_txBufferSize + p->GetSize () <= m_maxTxBufferSize)
     {
@@ -475,7 +515,7 @@ NistLteRlcUm::DoNotifyTxOpportunity (uint32_t bytes, uint8_t layer, uint8_t harq
 
   NS_LOG_LOGIC ("First SDU size    = " << (*(m_txBuffer.begin()))->GetSize ());
 
-  if ((uint8_t) harqId == 1) 
+  if ((uint8_t) harqId == 1)
   {
     NS_LOG_LOGIC("Pushing back another packet for blind retransmissions");
     // Insert at the FRONT: every slot of the grant cycle must re-serve the same
@@ -487,6 +527,11 @@ NistLteRlcUm::DoNotifyTxOpportunity (uint32_t bytes, uint8_t layer, uint8_t harq
     m_txBufferSize += copyPacket->GetSize ();
 //    std::cin.get();
   }
+
+  // While the pushed-back head is being re-served on the announced retx slots,
+  // its grant cycle is on air: queue management (freshness flush, PDB sweep)
+  // must not evict it (TS 38.321 5.22.1.4.2, no announced slot is abandoned).
+  m_headIsInFlight = ((uint8_t) harqId == 1);
 
 }
 
@@ -1257,16 +1302,21 @@ void
 NistLteRlcUm::DiscardExpiredSdus (void)
 {
   // TS 38.321 §5.22.1.3: an SL SDU that can no longer meet its packet delay
-  // budget shall be discarded instead of lingering in the queue. Only the
-  // queue-mode logical channels (!m_keepOnlyNewestSdu) are cleaned: a
-  // KeepOnlyNewestSdu queue holds at most one fresh SDU by construction and
-  // implements freshness by replacement.
-  if (m_keepOnlyNewestSdu)
-    {
-      return;
-    }
+  // budget shall be discarded instead of lingering in the queue. Applied to
+  // queue-mode channels and to KeepOnlyNewestSdu channels alike: since the
+  // per-session freshness keeps one SDU per session, a KeepOnlyNewestSdu
+  // queue can hold several sessions' SDUs, which must also age out. (For a
+  // whole-queue-flush channel the queue is [in-flight head, one fresh SDU],
+  // so the sweep is a no-op there.)
 
+  // Same-TB guard (TS 38.321 5.22.1.4.2): a pushed-back head is mid grant
+  // cycle, its remaining slots are announced; even an expired head is served
+  // out rather than abandoned mid-cycle.
   std::vector < Ptr<Packet> >::iterator it = m_txBuffer.begin ();
+  if (m_headIsInFlight && it != m_txBuffer.end ())
+    {
+      ++it;
+    }
   while (it != m_txBuffer.end ())
     {
       NrV2XTag v2xTag;
