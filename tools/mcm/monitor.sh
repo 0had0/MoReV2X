@@ -72,8 +72,8 @@ campaign_status () {             # $1 = results root, $2 = label
 render () {
   echo "MCM adapter status  $(date '+%H:%M:%S')"
   echo "-------------------------------------------------"
-  echo "campaign 4 (d0.6, 10 MHz, hybrid: REQUEST keep=1/retx=0, others queue mode, PDB 100 ms):"
-  campaign_status results/camp_d0.6_bw10_hybrid "d0.6 hybrid"
+  echo "campaign 5 (d0.6, 10 MHz, per-session freshness: REQUEST keep=1/retx=0 + session flush):"
+  campaign_status results/camp_d0.6_bw10_persess "d0.6 persess"
   gate_status
   echo "-------------------------------------------------"
   echo "when a run is DONE: python3 tools/mcm/session_metrics.py \\"
