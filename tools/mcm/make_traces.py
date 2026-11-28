@@ -55,8 +55,8 @@ FLOW_CLASSES = [
     ("REQUEST", "request", 3, 100, "dynamic", 2, 608, 0),
     ("RESPONSE", "response", 3, 100, "dynamic", 2, 190, 0),
     ("ACKNOWLEDGMENT", "acknowledgment", 3, 100, "dynamic", 2, 190, 0),
-    ("TERMINATION", "termination", 3, 500, "dynamic", 2, 190, 0),
-    ("CANCELLATION", "cancellation", 3, 500, "dynamic", 2, 190, 0),
+    ("TERMINATION", "termination", 3, 100, "dynamic", 2, 190, 0),
+    ("CANCELLATION", "cancellation", 3, 100, "dynamic", 2, 190, 0),
 ]
 
 
