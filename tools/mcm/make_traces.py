@@ -52,7 +52,7 @@ FLOW_CLASSES = [
     ("CAM",           "cam",           5, 100, "sps",     0, 200, 1),
     ("INTENT",        "intent",        5, 100, "dynamic", 0, 329, 1),
     ("EXECUTION_STATUS", "execution",  4, 100, "sps",     0, 329, 1),
-    ("REQUEST", "request", 3, 100, "dynamic", 2, 608, 0),
+    ("REQUEST", "request", 3, 100, "dynamic", 0, 608, 1),
     ("RESPONSE", "response", 3, 100, "dynamic", 2, 190, 0),
     ("ACKNOWLEDGMENT", "acknowledgment", 3, 100, "dynamic", 2, 190, 0),
     ("TERMINATION", "termination", 3, 100, "dynamic", 2, 190, 0),
